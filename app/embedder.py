@@ -33,12 +33,17 @@ CLIP_PRETRAINED = os.environ.get("CLIP_PRETRAINED", "openai")
 _DEFAULT_CLIP_MODEL_NAME = "ViT-B-16"
 _DEFAULT_CLIP_PRETRAINED = "openai"
 _DEFAULT_YOLO_MODEL_NAME = "yolov8n.pt"
+_DEFAULT_YOLO_CONF = 0.25
+_DEFAULT_IOU_THRESHOLD = 0.7
+_DEFAULT_YOLO_INPUT_SIZE = 640
 
 MAX_EMBED_CACHE_SIZE = int(os.environ.get("EMBED_CACHE_SIZE", 5000))
+CROP_MARGIN = float(os.environ.get("CROP_MARGIN", "0.10"))
+CROP_MARGIN = min(max(CROP_MARGIN, 0.0), 0.5)
 _embed_cache: OrderedDict[str, list[np.ndarray]] = OrderedDict()
 _cache_path: Path | None = None
 _cache_dirty = False
-_cache_lock = threading.Lock()
+_lru_lock = threading.Lock()  # guards _embed_cache and _cache_dirty
 
 # Persistent crop cache: asset_id -> list of (bbox, vec) pairs, one per detected
 # animal crop. An empty list means "no animal here". Keyed only by asset_id:
@@ -47,6 +52,7 @@ _cache_lock = threading.Lock()
 # touches an asset (poller, borderline, suggestions). Backed by SQLite so it
 # grows on disk only with the assets we actually process, not the whole library.
 _crops_db: sqlite3.Connection | None = None
+_db_lock = threading.Lock()  # guards _crops_db
 
 # ---------------------------------------------------------------------------
 # CLIP batch workers
@@ -102,6 +108,32 @@ def get_clip_error() -> str | None:
     return _clip_load_error
 
 
+def _inference_mode():
+    """torch.inference_mode() context, falling back to torch.no_grad() on stubs."""
+    inference_mode = getattr(torch, "inference_mode", None)
+    if inference_mode is not None:
+        return inference_mode()
+    return torch.no_grad()
+
+
+def _encode_with_autocast(model, tensors, device):
+    """Encode with FP16/BF16 autocast on CUDA, returning float32 features."""
+    if device == "cuda":
+        autocast = getattr(torch, "autocast", None)
+        if autocast is not None:
+            bf16 = getattr(torch, "bfloat16", None)
+            f16 = getattr(torch, "float16", None)
+            is_bf16_supported = getattr(torch.cuda, "is_bf16_supported", None)
+            if bf16 is not None and callable(is_bf16_supported) and is_bf16_supported():
+                amp_dtype = bf16
+            else:
+                amp_dtype = f16
+            if amp_dtype is not None:
+                with autocast("cuda", dtype=amp_dtype):
+                    return model.encode_image(tensors).float()
+    return model.encode_image(tensors).float()
+
+
 def _clip_batch_loop(worker_id: int) -> None:
     global _clip_batch_total, _clip_batch_count, _clip_preprocess_fn, _clip_load_error
     global runtime_errors, last_runtime_error
@@ -130,9 +162,14 @@ def _clip_batch_loop(worker_id: int) -> None:
         if first is _CLIP_STOP:
             break
         batch = [first]
+        stop_seen = False
         try:
             while len(batch) < CLIP_BATCH_SIZE:
-                batch.append(_embed_queue.get_nowait())
+                item = _embed_queue.get_nowait()
+                if item is _CLIP_STOP:
+                    stop_seen = True
+                    break
+                batch.append(item)
         except queue.Empty:
             pass
 
@@ -145,17 +182,17 @@ def _clip_batch_loop(worker_id: int) -> None:
             if stream is not None:
                 with torch.cuda.stream(stream):
                     tensors = stacked.to(device, non_blocking=True)
-                    with torch.no_grad():
-                        feats = model.encode_image(tensors)
+                    with _inference_mode():
+                        feats = _encode_with_autocast(model, tensors, device)
                         feats = feats / feats.norm(dim=-1, keepdim=True)
                 stream.synchronize()
-                vecs = feats.cpu().numpy()
+                vecs = feats.float().cpu().numpy()
             else:
                 with submit_lock(device):
-                    with torch.no_grad():
-                        feats = model.encode_image(stacked.to(device))
+                    with _inference_mode():
+                        feats = _encode_with_autocast(model, stacked.to(device), device)
                         feats = feats / feats.norm(dim=-1, keepdim=True)
-                    vecs = feats.cpu().numpy()
+                    vecs = feats.float().cpu().numpy()
         except Exception as e:
             log.warning(f"CLIP worker {worker_id} batch error: {e}")
             with _stats_lock:
@@ -166,6 +203,9 @@ def _clip_batch_loop(worker_id: int) -> None:
         for req, vec in zip(batch, vecs):
             req.result = vec
             req.event.set()
+
+        if stop_seen:
+            break
 
 
 def _ensure_clip_workers() -> None:
@@ -233,14 +273,33 @@ def embed_image(img: Image.Image) -> np.ndarray | None:
     return req.result
 
 
+def _expand_bbox(x1: float, y1: float, x2: float, y2: float, margin=None) -> tuple[float, float, float, float]:
+    """Expand a normalized box by `margin` of its width/height on each side, clamped
+    to [0.0, 1.0]. The caller keeps the original tight bbox for Immich face placement."""
+    if margin is None:
+        margin = CROP_MARGIN
+    bw = x2 - x1
+    bh = y2 - y1
+    dx = bw * margin
+    dy = bh * margin
+    return (
+        max(0.0, x1 - dx),
+        max(0.0, y1 - dy),
+        min(1.0, x2 + dx),
+        min(1.0, y2 + dy),
+    )
+
+
 def crop_animals(img: Image.Image, conf: float | None = None, with_conf: bool = False):
     """Detect animals and return (bbox_norm, crop) pairs, or (bbox_norm, crop, detection_conf)
     triples if with_conf=True (e.g. to bucket by detection strength, not just presence).
     Empty list means no animals found. conf overrides YOLO_CONF for this call only, see
-    detector.detect_animals."""
+    detector.detect_animals. DetectionError propagates (it is not 'no animals')."""
+    from detector import DetectionError, detect_animals
     try:
-        from detector import detect_animals
         detections = detect_animals(img, conf=conf)  # (conf, x1, y1, x2, y2)
+    except DetectionError:
+        raise
     except Exception as e:
         log.warning(f"YOLO detection failed: {e}")
         return []
@@ -248,7 +307,8 @@ def crop_animals(img: Image.Image, conf: float | None = None, with_conf: bool = 
     out = []
     for det_conf, x1, y1, x2, y2 in detections:
         bbox = (x1, y1, x2, y2)
-        crop = img.crop((int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)))
+        ex1, ey1, ex2, ey2 = _expand_bbox(x1, y1, x2, y2)
+        crop = img.crop((int(ex1 * w), int(ey1 * h), int(ex2 * w), int(ey2 * h)))
         out.append((bbox, crop, det_conf) if with_conf else (bbox, crop))
     return out
 
@@ -330,7 +390,8 @@ def crop_animals_cached(asset_id: str, conf: float | None = None, with_conf: boo
     out = []
     for det_conf, x1, y1, x2, y2 in boxes:
         bbox = (x1, y1, x2, y2)
-        crop = img.crop((int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)))
+        ex1, ey1, ex2, ey2 = _expand_bbox(x1, y1, x2, y2)
+        crop = img.crop((int(ex1 * w), int(ey1 * h), int(ex2 * w), int(ey2 * h)))
         out.append((bbox, crop, det_conf) if with_conf else (bbox, crop))
     return img, out
 
@@ -347,7 +408,7 @@ def store_crops(asset_id: str, pairs: list[tuple[list, np.ndarray]]) -> None:
         return
     try:
         blob = pickle.dumps(pairs)
-        with _cache_lock:
+        with _db_lock:
             _crops_db.execute(
                 "INSERT INTO crops (asset_id, data) VALUES (?, ?) "
                 "ON CONFLICT(asset_id) DO UPDATE SET data = excluded.data",
@@ -362,9 +423,10 @@ def _load_crops(asset_id: str) -> list[tuple[list, np.ndarray]] | None:
     if _crops_db is None:
         return None
     try:
-        with _cache_lock:
+        with _db_lock:
             row = _crops_db.execute("SELECT data FROM crops WHERE asset_id = ?", (asset_id,)).fetchone()
-        return pickle.loads(row[0]) if row is not None else None
+            blob = bytes(row[0]) if row is not None else None
+        return pickle.loads(blob) if blob is not None else None
     except Exception as e:
         log.warning(f"Could not read crops for {asset_id}: {e}")
         return None
@@ -402,7 +464,7 @@ def embed_crop_by_bbox(asset_id: str, bbox: list) -> np.ndarray | None:
     "not a pet" crop) never share a vector, and embed_asset_crops' per-asset list is untouched."""
     global _cache_dirty
     key = data.crop_entry_token({"asset_id": asset_id, "bbox": bbox})
-    with _cache_lock:
+    with _lru_lock:
         cached = _embed_cache.get(key)
         if cached is not None:
             _embed_cache.move_to_end(key)
@@ -413,10 +475,11 @@ def embed_crop_by_bbox(asset_id: str, bbox: list) -> np.ndarray | None:
         return None
     w, h = img.size
     x1, y1, x2, y2 = bbox
-    crop_img = img.crop((int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)))
+    ex1, ey1, ex2, ey2 = _expand_bbox(x1, y1, x2, y2)
+    crop_img = img.crop((int(ex1 * w), int(ey1 * h), int(ex2 * w), int(ey2 * h)))
     vec = embed_image(crop_img)
     if vec is not None:
-        with _cache_lock:
+        with _lru_lock:
             _embed_cache[key] = vec
             _embed_cache.move_to_end(key)
             if len(_embed_cache) > MAX_EMBED_CACHE_SIZE:
@@ -426,19 +489,31 @@ def embed_crop_by_bbox(asset_id: str, bbox: list) -> np.ndarray | None:
 
 
 def _cache_suffix() -> str:
-    """Cache files are namespaced by model so switching CLIP_MODEL_NAME/CLIP_PRETRAINED or
-    YOLO_MODEL_NAME can't silently mix embeddings or crop boxes from different vector spaces
-    or detectors. embeddings.pkl and crops.db both store crops of whatever YOLO detects, then
-    CLIP-embeds them, so both models are part of the cache key. The default combo keeps the
-    original unsuffixed filenames so existing installs don't lose their cache."""
+    """Cache files are namespaced by model and tuning params so switching
+    CLIP_MODEL_NAME/CLIP_PRETRAINED, YOLO_MODEL_NAME, YOLO_CONF, IOU_THRESHOLD, or
+    YOLO_INPUT_SIZE can't silently mix embeddings or crop boxes from different vector
+    spaces, detectors, or thresholds. embeddings.pkl and crops.db both store crops of
+    whatever YOLO detects, then CLIP-embeds them, so all of these are part of the cache
+    key. The default combo keeps the original unsuffixed filenames so existing installs
+    don't lose their cache."""
     import detector as _det
     if (
         CLIP_MODEL_NAME == _DEFAULT_CLIP_MODEL_NAME
         and CLIP_PRETRAINED == _DEFAULT_CLIP_PRETRAINED
         and _det.YOLO_MODEL_NAME == _DEFAULT_YOLO_MODEL_NAME
+        and _det.YOLO_CONF == _DEFAULT_YOLO_CONF
+        and _det.IOU_THRESHOLD == _DEFAULT_IOU_THRESHOLD
+        and _det.YOLO_INPUT_SIZE == _DEFAULT_YOLO_INPUT_SIZE
     ):
         return ""
-    raw = f"{CLIP_MODEL_NAME}_{CLIP_PRETRAINED}_{_det.YOLO_MODEL_NAME}"
+    parts = [CLIP_MODEL_NAME, CLIP_PRETRAINED, _det.YOLO_MODEL_NAME]
+    if _det.YOLO_CONF != _DEFAULT_YOLO_CONF:
+        parts.append(f"conf{_det.YOLO_CONF:g}")
+    if _det.IOU_THRESHOLD != _DEFAULT_IOU_THRESHOLD:
+        parts.append(f"iou{_det.IOU_THRESHOLD:g}")
+    if _det.YOLO_INPUT_SIZE != _DEFAULT_YOLO_INPUT_SIZE:
+        parts.append(f"size{_det.YOLO_INPUT_SIZE}")
+    raw = "_".join(parts)
     safe = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_")[:80]
     return f"_{safe}"
 
@@ -451,7 +526,7 @@ def load_embed_cache(data_dir: Path) -> None:
         try:
             with open(_cache_path, "rb") as f:
                 loaded = pickle.load(f)
-            with _cache_lock:
+            with _lru_lock:
                 _embed_cache.update(loaded)
                 while len(_embed_cache) > MAX_EMBED_CACHE_SIZE:
                     _embed_cache.popitem(last=False)
@@ -463,6 +538,7 @@ def load_embed_cache(data_dir: Path) -> None:
     try:
         _crops_db = sqlite3.connect(crops_db_path, check_same_thread=False)
         _crops_db.execute("PRAGMA journal_mode=WAL")
+        _crops_db.execute("PRAGMA busy_timeout=5000")
         _crops_db.execute("PRAGMA synchronous=NORMAL")
         _crops_db.execute("CREATE TABLE IF NOT EXISTS crops (asset_id TEXT PRIMARY KEY, data BLOB NOT NULL)")
         _crops_db.commit()
@@ -477,7 +553,7 @@ def _save_embed_cache() -> None:
     global _cache_dirty
     if _cache_path is None:
         return
-    with _cache_lock:
+    with _lru_lock:
         if not _cache_dirty:
             return
         snapshot = dict(_embed_cache)
@@ -499,7 +575,7 @@ def save_embed_cache() -> None:
 def embed_asset_crops(asset_id: str, require_animal: bool = False) -> list[np.ndarray]:
     """Return one embedding per detected animal crop. Falls back to full image if no crops and require_animal is False."""
     global _cache_dirty
-    with _cache_lock:
+    with _lru_lock:
         cached = _embed_cache.get(asset_id)
         if cached is not None:
             _embed_cache.move_to_end(asset_id)
@@ -519,7 +595,7 @@ def embed_asset_crops(asset_id: str, require_animal: bool = False) -> list[np.nd
     else:
         vecs = [v for v in (embed_image(crop_img) for _, crop_img in crops) if v is not None]
     if vecs:
-        with _cache_lock:
+        with _lru_lock:
             _embed_cache[asset_id] = vecs
             _embed_cache.move_to_end(asset_id)
             if len(_embed_cache) > MAX_EMBED_CACHE_SIZE:

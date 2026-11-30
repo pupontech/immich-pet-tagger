@@ -44,9 +44,9 @@ COPY requirements.txt .
 # opencv-python (GUI variant, installed by ultralytics) is replaced by headless;
 # explicit uninstall removes the orphaned opencv_python.libs directory.
 RUN pip install --no-cache-dir -r requirements.txt \
-    && pip uninstall -y opencv-python \
-    && pip install --no-cache-dir opencv-python-headless \
-    && pip uninstall -y triton 2>/dev/null || true
+    && (pip uninstall -y opencv-python || true) \
+    && pip install --no-cache-dir "opencv-python-headless>=4.10.0,<4.12" \
+    && (pip uninstall -y triton 2>/dev/null || true)
 
 # Runtime stage: clean base + only the final venv state (no ghost install layers).
 FROM python:3.12-slim
@@ -75,10 +75,18 @@ WORKDIR /app
 COPY VERSION .
 COPY app/ .
 
+# Run as an unprivileged user. Create and chown /data BEFORE declaring VOLUME
+# so the ownership is preserved in the image layer for fresh volumes.
+RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin app \
+    && mkdir -p /data \
+    && chown -R app:app /data /app
+
 # Use /data as the working directory so downloads (like YOLO models) go there
 WORKDIR /data
 VOLUME ["/data"]
 
 EXPOSE 8000
+
+USER app
 
 CMD ["python", "/app/main.py"]

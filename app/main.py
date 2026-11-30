@@ -25,6 +25,7 @@ from pathlib import Path
 from embedder import load_embed_cache
 from api import router as api_router
 from device import inference_workers, pick_device
+import data
 import inference
 import detector as det
 import embedder as emb
@@ -48,8 +49,15 @@ async def polling_loop():
             log.info("Starting poll cycle...")
             async with state.scan_lock:
                 state.scan_cancel.clear()
-                await asyncio.to_thread(inference.run_scan, DATA_DIR, migrate=not migrated, cancel=state.scan_cancel)
+                result = await asyncio.to_thread(inference.run_scan, DATA_DIR, migrate=not migrated, cancel=state.scan_cancel)
                 migrated = True
+                # Merge the cycle's low-confidence guesses into the persisted queue and the
+                # in-memory state so they survive a restart and show in the review UI.
+                low_conf = result[1] if isinstance(result, tuple) else (result or {}).get("low_conf", [])
+                if low_conf:
+                    merged = data.merge_low_confidence(data.load_low_confidence(Path(DATA_DIR)), low_conf)
+                    data.save_low_confidence(merged, Path(DATA_DIR))
+                    state.scan_low_conf_assets = merged
             log.info("Poll cycle complete.")
         except Exception as e:
             log.exception(f"Poll cycle failed: {e}")

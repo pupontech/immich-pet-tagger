@@ -6,6 +6,7 @@ Usage:
 The classifier is cached to disk and only rebuilt when refs or negatives change.
 """
 
+import os
 import pickle
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ import numpy as np
 
 import classifier as clf_mod
 import data
+import detector as det
 import embedder as emb
 
 DATA_DIR = Path("/data")
@@ -28,13 +30,23 @@ def load_or_build_classifier():
         for n in pet_names
     }
     pet_names = [n for n in pet_names if refs_per_pet.get(n)]
+    if not pet_names:
+        print("No pets with reference photos found; nothing to classify.")
+        sys.exit(0)
     negatives = data.load_negatives(DATA_DIR)
 
-    fp = clf_mod.classifier_fingerprint(pet_names, refs_per_pet, negatives)
+    # The classifier embeds with CLIP and crops with YOLO, so the model combo is
+    # part of the cache key, not just the refs/negatives fingerprint.
+    base_fp = clf_mod.classifier_fingerprint(pet_names, refs_per_pet, negatives)
+    fp = f"{base_fp}:{emb.CLIP_MODEL_NAME}:{emb.CLIP_PRETRAINED}:{det.YOLO_MODEL_NAME}"
 
     if CACHE_FILE.exists():
-        cached = pickle.loads(CACHE_FILE.read_bytes())
-        if cached.get("fingerprint") == fp:
+        try:
+            cached = pickle.loads(CACHE_FILE.read_bytes())
+        except Exception as e:
+            print(f"Could not load classifier cache ({CACHE_FILE}): {e}; rebuilding.")
+            cached = None
+        if cached is not None and isinstance(cached, dict) and cached.get("fingerprint") == fp:
             print("Loaded classifier from cache.")
             return cached["names"], cached["clf"], cached["scaler"]
 
@@ -45,7 +57,9 @@ def load_or_build_classifier():
         sys.exit(1)
     names, clf, scaler = result
 
-    CACHE_FILE.write_bytes(pickle.dumps({"fingerprint": fp, "names": names, "clf": clf, "scaler": scaler}))
+    tmp = CACHE_FILE.with_suffix(CACHE_FILE.suffix + ".tmp")
+    tmp.write_bytes(pickle.dumps({"fingerprint": fp, "names": names, "clf": clf, "scaler": scaler}))
+    os.replace(tmp, CACHE_FILE)
     print("Classifier built and cached.")
     return names, clf, scaler
 

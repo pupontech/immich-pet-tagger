@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -95,12 +96,88 @@ class PetCropAssets(BaseModel):
     assets: Optional[list[CropRef]] = None  # crop-centric format
 
 
-_VERSION_FILE = Path(__file__).parent / "VERSION"
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _validate_pet_name(name: str) -> str:
+    """Return the stripped pet name, or raise 400 if it is empty or unsafe as a folder key."""
+    name = (name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name cannot be empty")
+    if name == ".." or "/" in name or "\\" in name or "\x00" in name:
+        raise HTTPException(status_code=400, detail="Name contains invalid characters")
+    return name
+
+
+def _normalize_date_range(since: str | None, until: str | None) -> tuple[str | None, str | None]:
+    """Validate and strip a since/until pair. Empty/whitespace-only values become None.
+    Raises 400 unless both are YYYY-MM-DD and since <= until when both are set."""
+    def _check(v: str | None, label: str) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            return None
+        if not _DATE_RE.fullmatch(v):
+            raise HTTPException(status_code=400, detail=f"{label} must be YYYY-MM-DD")
+        try:
+            datetime.strptime(v, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"{label} must be YYYY-MM-DD")
+        return v
+
+    since = _check(since, "since")
+    until = _check(until, "until")
+    if since and until and since > until:
+        raise HTTPException(status_code=400, detail="since must be on or before until")
+    return since, until
+
+
+def _prune_low_confidence(whole_assets: set[str] | None = None, crop_entries: list | None = None) -> None:
+    """Remove reviewed items from the persisted low-confidence queue and in-memory state.
+
+    whole_assets: asset ids dropped entirely (skips, whole-photo refs/negatives).
+    crop_entries: dicts with asset_id/bbox dropping only that one crop; a bbox of None
+    in a crop entry means a whole-photo entry and drops the whole asset."""
+    drop_assets = set(whole_assets or ())
+    drop_keys: set = set()
+    for e in (crop_entries or []):
+        if not isinstance(e, dict) or not e.get("asset_id"):
+            continue
+        if e.get("bbox"):
+            drop_keys.add(data.crop_entry_key({"asset_id": e["asset_id"], "bbox": e["bbox"]}))
+        else:
+            drop_assets.add(e["asset_id"])
+
+    def keep(item: dict) -> bool:
+        if item.get("asset_id") in drop_assets:
+            return False
+        if drop_keys and data.crop_entry_key(item) in drop_keys:
+            return False
+        return True
+
+    persisted = [i for i in data.load_low_confidence(DATA_DIR) if keep(i)]
+    data.save_low_confidence(persisted, DATA_DIR)
+    state.scan_low_conf_assets = [i for i in state.scan_low_conf_assets if keep(i)]
+
+
+def _evenly_spaced_indices(total: int, k: int) -> list[int]:
+    """Return k indices into a list of length `total`, evenly spaced and including both
+    ends (0 and total-1). Assumes 1 <= k <= total."""
+    if k == 1:
+        return [0]
+    return [round((total - 1) * i / (k - 1)) for i in range(k)]
+
+
+_VERSION_FILE_LOCAL = Path(__file__).parent / "VERSION"
+_VERSION_FILE_ROOT = Path(__file__).parent.parent / "VERSION"
+
 
 @router.get("/version")
 async def get_version():
+    version_file = _VERSION_FILE_LOCAL if _VERSION_FILE_LOCAL.exists() else _VERSION_FILE_ROOT
     try:
-        return {"version": _VERSION_FILE.read_text().strip()}
+        return {"version": version_file.read_text().strip()}
     except FileNotFoundError:
         return {"version": "unknown"}
 
@@ -148,9 +225,9 @@ async def _visual_search(
 ) -> list[dict]:
     """Query Immich smart search using ref asset IDs instead of text.
     Runs all ref queries in parallel and returns deduplicated candidates."""
-    if len(ref_ids) > sample:
-        step = len(ref_ids) / sample
-        sampled = [ref_ids[int(i * step)] for i in range(sample)]
+    n = len(ref_ids)
+    if n > sample:
+        sampled = [ref_ids[i] for i in _evenly_spaced_indices(n, sample)]
     else:
         sampled = ref_ids
 
@@ -203,9 +280,8 @@ async def list_pets():
 @router.post("/pets")
 async def create_pet(pet: PetCreate):
     config = data.load_config(DATA_DIR)
-    name = pet.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Name cannot be empty")
+    name = _validate_pet_name(pet.name)
+    since, until = _normalize_date_range(pet.since, pet.until)
     if name.lower() in {k.lower() for k in config}:
         raise HTTPException(status_code=409, detail=f"Pet '{name}' already exists")
 
@@ -215,7 +291,7 @@ async def create_pet(pet: PetCreate):
         raise HTTPException(status_code=resp.status_code, detail=f"Immich error: {resp.text}")
 
     person_id = resp.json().get("id")
-    config[name] = {"person_id": person_id, "since": pet.since, "until": pet.until, "description": pet.description}
+    config[name] = {"person_id": person_id, "since": since, "until": until, "description": pet.description}
     data.save_config(config, DATA_DIR)
     (PETS_DIR / person_id).mkdir(parents=True, exist_ok=True)
     log.info(f"Created pet '{name}' with person_id={person_id}")
@@ -228,7 +304,7 @@ async def update_pet(name: str, update: PetUpdate):
     if name not in config:
         raise HTTPException(status_code=404, detail=f"Pet '{name}' not found")
 
-    new_name = update.name.strip() if update.name else None
+    new_name = _validate_pet_name(update.name) if update.name is not None else None
     if new_name and new_name != name:
         if new_name.lower() in {k.lower() for k in config if k != name}:
             raise HTTPException(status_code=409, detail=f"Pet '{new_name}' already exists")
@@ -245,15 +321,37 @@ async def update_pet(name: str, update: PetUpdate):
         config[new_name] = config.pop(name)
         name = new_name
 
-    if "since" in update.model_fields_set:
-        config[name]["since"] = update.since
-    if "until" in update.model_fields_set:
-        config[name]["until"] = update.until
+    if "since" in update.model_fields_set or "until" in update.model_fields_set:
+        new_since = update.since if "since" in update.model_fields_set else config[name].get("since")
+        new_until = update.until if "until" in update.model_fields_set else config[name].get("until")
+        new_since, new_until = _normalize_date_range(new_since, new_until)
+        config[name]["since"] = new_since
+        config[name]["until"] = new_until
     if "description" in update.model_fields_set:
         config[name]["description"] = update.description
     data.save_config(config, DATA_DIR)
     log.info(f"Updated pet '{name}'")
     return {"ok": True}
+
+
+def _unlink_pet_locally(config: dict, name: str, old_person_id: str | None, old_refs: list[dict]) -> None:
+    """Move the pet's refs from the old person_id folder to the pet-name folder (the folder
+    used once person_id is unset) and unset person_id. Called when the replacement Immich
+    person could not be created, so the refs the old person used to own are not orphaned."""
+    if old_person_id:
+        cleaned_refs = [
+            {"asset_id": r["asset_id"], "crop_idx": r.get("crop_idx"), "bbox": r.get("bbox"), "face_id": None}
+            for r in old_refs
+        ]
+        data.save_pet_refs(name, cleaned_refs, DATA_DIR)
+        old_dir = PETS_DIR / old_person_id
+        if old_dir.exists() and old_dir != (PETS_DIR / name):
+            try:
+                shutil.rmtree(old_dir)
+            except Exception as e:
+                log.warning(f"Could not remove old pet folder {old_dir}: {e}")
+    config[name]["person_id"] = None
+    data.save_config(config, DATA_DIR)
 
 
 @router.post("/pets/{name}/reset-immich")
@@ -291,16 +389,13 @@ async def reset_pet_immich(name: str):
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.post(f"{imm.IMMICH_URL}/api/people", headers=imm.headers(), json={"name": name})
     except httpx.ConnectError:
-        config[name]["person_id"] = None
-        data.save_config(config, DATA_DIR)
+        _unlink_pet_locally(config, name, old_person_id, old_refs)
         raise HTTPException(status_code=503, detail="Cannot reach Immich. Is it running? Pet has been unlinked.")
     except httpx.TimeoutException:
-        config[name]["person_id"] = None
-        data.save_config(config, DATA_DIR)
+        _unlink_pet_locally(config, name, old_person_id, old_refs)
         raise HTTPException(status_code=504, detail="Immich did not respond in time. Pet has been unlinked.")
     if resp.status_code not in (200, 201):
-        config[name]["person_id"] = None
-        data.save_config(config, DATA_DIR)
+        _unlink_pet_locally(config, name, old_person_id, old_refs)
         raise HTTPException(
             status_code=resp.status_code,
             detail=f"Immich error creating person: {resp.text}. Pet '{name}' has been unlinked from Immich. Re-create it from the pet settings.",
@@ -308,8 +403,7 @@ async def reset_pet_immich(name: str):
 
     new_person_id = resp.json().get("id")
     if not new_person_id:
-        config[name]["person_id"] = None
-        data.save_config(config, DATA_DIR)
+        _unlink_pet_locally(config, name, old_person_id, old_refs)
         raise HTTPException(status_code=502, detail="Immich returned no person ID. Pet has been unlinked. Re-create it from the pet settings.")
 
     # Clean up the old pet folder now that refs were already loaded above.
@@ -389,6 +483,10 @@ async def add_negatives(body: NegativesBody):
     merged, added = _append_negatives(
         [{"asset_id": e.asset_id, "bbox": e.bbox} for e in body.entries] + list(body.asset_ids)
     )
+    _prune_low_confidence(
+        whole_assets=set(body.asset_ids),
+        crop_entries=[{"asset_id": e.asset_id, "bbox": e.bbox} for e in body.entries],
+    )
     log.info(f"Negatives: {len(merged)} total (+{added} new)")
     return {"ok": True, "count": len(merged)}
 
@@ -420,6 +518,7 @@ async def add_negatives_batch(body: PetAssets):
         await asyncio.to_thread(warm_cache)
 
     merged, added = _append_negatives(valid_ids)
+    _prune_low_confidence(whole_assets=set(valid_ids))
     log.info(f"Negatives batch: {len(merged)} total (+{added} new, {len(invalid_ids)} invalid)")
     return {"ok": True, "count": len(merged), "added": added, "invalid_ids": invalid_ids}
 
@@ -479,6 +578,7 @@ async def add_skipped(body: PetAssets):
     existing = data.load_skipped_ids(DATA_DIR)
     merged = list(dict.fromkeys(existing + body.asset_ids))  # keep order, newest last
     data.save_skipped_ids(merged, DATA_DIR)
+    _prune_low_confidence(whole_assets=set(body.asset_ids))
     return {"count": len(merged)}
 
 
@@ -579,6 +679,7 @@ async def set_pet_assets(name: str, body: PetCropAssets):
             "face_id": face_id,
         })
     data.save_pet_refs(folder_key, final_refs, DATA_DIR)
+    _prune_low_confidence(crop_entries=[{"asset_id": cr.asset_id, "bbox": cr.bbox} for cr in crop_refs])
     return {"ok": True, "count": len(final_refs), "faces_added": ok, "faces_failed": fail}
 
 
@@ -1165,9 +1266,8 @@ class PetImport(BaseModel):
 
 @router.post("/pets/import")
 async def import_pet(body: PetImport):
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Name cannot be empty")
+    name = _validate_pet_name(body.name)
+    since, until = _normalize_date_range(body.since, body.until)
     config = data.load_config(DATA_DIR)
     if name.lower() in {k.lower() for k in config}:
         raise HTTPException(status_code=409, detail=f"Pet '{name}' already exists")
@@ -1215,16 +1315,19 @@ async def import_pet(body: PetImport):
         verified = await asyncio.to_thread(resolve_all, candidates)
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
-    n = min(len(verified), 20)
+    total = len(verified)
+    n = min(total, 20)
+    idxs = _evenly_spaced_indices(total, n) if n > 1 and total > n else list(range(n))
     assets = [
-        {"asset_id": verified[int(i * len(verified) / n)][0], "face_id": verified[int(i * len(verified) / n)][1], "bbox": verified[int(i * len(verified) / n)][2]}
-        for i in range(n)
-    ] if n else []
+        {"asset_id": verified[i][0], "face_id": verified[i][1], "bbox": verified[i][2]}
+        for i in idxs
+    ]
 
     (PETS_DIR / body.person_id).mkdir(parents=True, exist_ok=True)
     data.save_pet_refs(body.person_id, assets, DATA_DIR)
-    config[name] = {"person_id": body.person_id, "description": body.description, "since": body.since, "until": body.until}
+    config[name] = {"person_id": body.person_id, "description": body.description, "since": since, "until": until}
     data.save_config(config, DATA_DIR)
+    _prune_low_confidence(crop_entries=[{"asset_id": a["asset_id"], "bbox": a["bbox"]} for a in assets])
     log.info(f"Imported pet '{name}' from person_id={body.person_id} with {len(assets)} refs")
     return {"name": name, "person_id": body.person_id, "ref_count": len(assets)}
 
@@ -1287,6 +1390,10 @@ async def _run_manual_scan(generation: int, scan_since: str, scan_until: str | N
             )
             if state.scan_generation == generation:
                 state.scan_low_conf_assets = low_conf_assets
+                # Merge with any queue persisted by earlier scans/polls and persist the
+                # result, so the review queue survives a restart.
+                merged = data.merge_low_confidence(data.load_low_confidence(DATA_DIR), low_conf_assets)
+                data.save_low_confidence(merged, DATA_DIR)
                 state.manual_scan_result = data.load_poll_status(DATA_DIR)
     except Exception as e:
         if state.scan_generation == generation:
@@ -1320,8 +1427,11 @@ async def get_scan_low_confidence():
     config = data.load_config(DATA_DIR)
     skipped = set(data.load_skipped_ids(DATA_DIR))
     neg_index = data.index_crop_entries(data.load_negatives(DATA_DIR))
+    # Load any queue persisted by earlier scans/polls (e.g. before a restart), merged
+    # with the in-memory results of the latest manual scan.
+    queue = data.merge_low_confidence(data.load_low_confidence(DATA_DIR), state.scan_low_conf_assets)
     seen: dict = {}
-    for a in (state.scan_low_conf_assets or []):
+    for a in queue:
         aid = a["asset_id"]
         if aid in skipped or data.crop_entry_matches(neg_index, aid, a.get("bbox")):
             continue

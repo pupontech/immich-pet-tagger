@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+data/
+tests/
+__pycache__/
+*.pyc
+*.pyo
+screenshot.png
+*.md
+TODO.md

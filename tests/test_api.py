@@ -201,3 +201,140 @@ def test_borderline_skips_photo_where_pet_is_already_confident(monkeypatch):
 
     r = asyncio.run(run())
     assert [(a["id"], a["crops"][0]["crop_idx"]) for a in r["assets"]] == [("unsure", 0)]
+
+
+# ---------------------------------------------------------------------------
+# Sampling
+# ---------------------------------------------------------------------------
+
+def test_evenly_spaced_indices_includes_both_ends():
+    assert api._evenly_spaced_indices(20, 8)[0] == 0
+    assert api._evenly_spaced_indices(20, 8)[-1] == 19
+
+
+def test_evenly_spaced_indices_single():
+    assert api._evenly_spaced_indices(20, 1) == [0]
+
+
+def test_evenly_spaced_indices_all():
+    assert api._evenly_spaced_indices(5, 5) == [0, 1, 2, 3, 4]
+
+
+def test_visual_search_sampling_includes_last(monkeypatch):
+    class _Client:
+        def __init__(self):
+            self.queried = []
+
+        async def post(self, url, headers=None, json=None):
+            self.queried.append(json["queryAssetId"])
+            return _FakeResponse(200, {"assets": {"items": []}})
+
+    monkeypatch.setattr(api.imm, "uses_search_filter", lambda: False)
+    monkeypatch.setattr(api.imm, "drop_foreign_assets", lambda items, label: items)
+    ref_ids = [f"r{i}" for i in range(20)]
+    client = _Client()
+    asyncio.run(api._visual_search(client, ref_ids, {}, set(), sample=8))
+    assert len(client.queried) == 8
+    assert client.queried[0] == "r0"
+    assert client.queried[-1] == "r19"
+
+
+# ---------------------------------------------------------------------------
+# Pet name / date validation
+# ---------------------------------------------------------------------------
+
+def test_validate_pet_name_rejects_unsafe():
+    for bad in ("", "   ", "..", "a/b", "a\\b", "a\x00b"):
+        with pytest.raises(api.HTTPException):
+            api._validate_pet_name(bad)
+    assert api._validate_pet_name("  Rex  ") == "Rex"
+
+
+def test_normalize_date_range_valid():
+    assert api._normalize_date_range("2026-01-01", "2026-12-31") == ("2026-01-01", "2026-12-31")
+    assert api._normalize_date_range("", None) == (None, None)
+    assert api._normalize_date_range(None, "  ") == (None, None)
+
+
+def test_normalize_date_range_invalid():
+    for since, until in (("2026-13-01", None), ("2026/01/01", None), ("2026-01-01", "2025-01-01")):
+        with pytest.raises(api.HTTPException):
+            api._normalize_date_range(since, until)
+
+
+def test_create_pet_rejects_invalid_name(monkeypatch):
+    monkeypatch.setattr(api.data, "load_config", lambda dd: {})
+    with pytest.raises(api.HTTPException) as ei:
+        asyncio.run(api.create_pet(api.PetCreate(name="bad/name", description="d")))
+    assert ei.value.status_code == 400
+
+
+def test_create_pet_rejects_invalid_since(monkeypatch):
+    monkeypatch.setattr(api.data, "load_config", lambda dd: {})
+    with pytest.raises(api.HTTPException) as ei:
+        asyncio.run(api.create_pet(api.PetCreate(name="Rex", since="2026/01/01", description="d")))
+    assert ei.value.status_code == 400
+
+
+def test_create_pet_rejects_since_after_until(monkeypatch):
+    monkeypatch.setattr(api.data, "load_config", lambda dd: {})
+    with pytest.raises(api.HTTPException) as ei:
+        asyncio.run(api.create_pet(api.PetCreate(name="Rex", since="2026-02-01", until="2026-01-01", description="d")))
+    assert ei.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# reset_pet_immich ref preservation on replacement-person failure
+# ---------------------------------------------------------------------------
+
+def test_reset_pet_immich_preserves_refs_on_create_failure(monkeypatch, tmp_path):
+    config = {"fido": {"person_id": "person-1"}}
+    refs = [{"asset_id": "asset-1", "crop_idx": None, "bbox": None, "face_id": "face-1"}]
+    saved_refs = {}
+    saved_config = {}
+
+    monkeypatch.setattr(api.data, "load_config", lambda data_dir: config)
+    monkeypatch.setattr(api.data, "save_config", lambda cfg, data_dir: saved_config.update(cfg))
+    monkeypatch.setattr(api.data, "load_pet_refs", lambda person_id, data_dir: refs if person_id == "person-1" else [])
+    monkeypatch.setattr(api.data, "save_pet_refs", lambda person_id, refs_, data_dir: saved_refs.__setitem__(person_id, refs_))
+    monkeypatch.setattr(api, "PETS_DIR", tmp_path)
+
+    calls = []
+    responses = {
+        "/api/people/person-1": _FakeResponse(200),
+        "/api/people": _FakeResponse(500, {}, "boom"),
+    }
+    monkeypatch.setattr(api.httpx, "AsyncClient", lambda *a, **kw: _FakeAsyncClient(calls, responses, *a, **kw))
+
+    with pytest.raises(api.HTTPException) as ei:
+        asyncio.run(api.reset_pet_immich("fido"))
+
+    assert ei.value.status_code == 500
+    assert saved_refs["fido"] == [{"asset_id": "asset-1", "crop_idx": None, "bbox": None, "face_id": None}]
+    assert saved_config["fido"]["person_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# low_confidence prune
+# ---------------------------------------------------------------------------
+
+def test_prune_low_confidence(tmp_path, monkeypatch):
+    import state
+    import data as _data
+
+    monkeypatch.setattr(api, "DATA_DIR", tmp_path)
+    items = [
+        {"asset_id": "a1", "bbox": None, "pet_name": "Rex", "prob": 0.5, "date": "x"},
+        {"asset_id": "a2", "bbox": [0.1, 0.2, 0.3, 0.4], "pet_name": "Rex", "prob": 0.6, "date": "x"},
+        {"asset_id": "a3", "bbox": None, "pet_name": "Rex", "prob": 0.7, "date": "x"},
+    ]
+    _data.save_low_confidence(items, tmp_path)
+    monkeypatch.setattr(state, "scan_low_conf_assets", list(items))
+
+    api._prune_low_confidence(
+        whole_assets={"a3"},
+        crop_entries=[{"asset_id": "a2", "bbox": [0.1, 0.2, 0.3, 0.4]}],
+    )
+
+    assert [i["asset_id"] for i in _data.load_low_confidence(tmp_path)] == ["a1"]
+    assert [i["asset_id"] for i in state.scan_low_conf_assets] == ["a1"]

@@ -50,15 +50,46 @@ def parse_date(s: str | None) -> date | None:
         return None
 
 
+def _parse_ts(ts: str) -> datetime:
+    """Parse an Immich ISO timestamp, tolerating 'Z' or naive offsets, normalized to UTC."""
+    s = ts.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
 def asset_in_range(time_str: str, since: str | None, until: str | None) -> bool:
     d = parse_date(time_str)
     if d is None:
         return True
-    if since and d < date.fromisoformat(since):
+    since_d = parse_date(since)
+    until_d = parse_date(until)
+    if since_d and d < since_d:
         return False
-    if until and d > date.fromisoformat(until):
+    if until_d and d > until_d:
         return False
     return True
+
+
+def _safe_next_cursor(assets: list[tuple[str, str, str]], failed_assets: set[str], last_ts: str) -> str:
+    """Cursor to persist after a non-manual cycle, honoring partial failures.
+
+    With failures, advance only up to the latest successful asset strictly earlier than the
+    earliest failed asset's createdAt, so a transient Immich failure on one photo is retried
+    on the next poll instead of being skipped. If the first asset failed (no earlier
+    success), keep the previous cursor."""
+    by_id = {aid: cursor_ts for aid, cursor_ts, _ in assets}
+    failed = [_parse_ts(by_id[aid]) for aid in failed_assets if aid in by_id]
+    if not failed:
+        latest = max(by_id.values(), key=_parse_ts)
+        return _advance_ms(latest)
+    earliest_failed = min(failed)
+    successes = [
+        cursor_ts for aid, cursor_ts in by_id.items()
+        if aid not in failed_assets and _parse_ts(cursor_ts) < earliest_failed
+    ]
+    if not successes:
+        return last_ts
+    return _advance_ms(max(successes, key=_parse_ts))
 
 
 def classify_outcome(pet_name: str, prob: float, time_str: str, cfg: dict, threshold: float = THRESHOLD) -> str:
@@ -200,7 +231,6 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
             data.save_last_timestamp(datetime.now(timezone.utc).isoformat(), dd)
         return
 
-    latest_ts = max((cursor_ts for _, cursor_ts, _ in assets), default=last_ts)
     threshold = THRESHOLD
     threshold_fallback = THRESHOLD_FALLBACK
     yolo_conf = det.YOLO_CONF
@@ -225,7 +255,12 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
                 counts["no_thumb"] += 1
             return
         asset_errors_before = inference.model_error_count()
-        detected = emb.crop_animals(img, conf=yolo_conf)
+        try:
+            detected = emb.crop_animals(img, conf=yolo_conf)
+        except Exception as e:
+            log.warning(f"Detection failed for {aid}: {e}")
+            mark_failed(aid)
+            return
         if not detected:
             crops = [(None, img)]
         else:
@@ -307,6 +342,7 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
 
     log.info(f"Processing {len(assets)} assets with {emb.SCAN_WORKERS} workers")
     t0 = time.time()
+    det_errors_before = det.runtime_errors
     with ThreadPoolExecutor(max_workers=emb.SCAN_WORKERS) as executor:
         futures = {executor.submit(process_asset, aid, taken_ts): aid for aid, _, taken_ts in assets}
         for future in as_completed(futures):
@@ -326,9 +362,10 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
     clip_avg = emb.get_avg_batch_size()
     with _det._yolo_stats_lock:
         yolo_avg = _det.yolo_batch_total / _det.yolo_batch_count if _det.yolo_batch_count else 0
+    throughput = len(assets) / elapsed if elapsed > 0 else 0.0
     log.info(
         f"STATS | assets={len(assets)} elapsed={elapsed:.1f}s "
-        f"throughput={len(assets)/elapsed:.1f}/s "
+        f"throughput={throughput:.1f}/s "
         f"yolo_batch={yolo_avg:.1f} clip_batch={clip_avg:.1f} "
         f"counts={counts}"
     )
@@ -337,10 +374,15 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
 
     # Raised before the cursor is saved, so the next cycle retries these assets.
     reason = inference.describe_model_failure(errors_before)
-    if reason and failed_assets and len(failed_assets) >= len(assets) - counts["no_thumb"]:
-        raise RuntimeError(f"Could not process any of the {len(failed_assets)} scanned photos. {reason}")
+    all_failed = bool(failed_assets) and len(failed_assets) >= len(assets) - counts["no_thumb"]
+    detector_failed = det.runtime_errors > det_errors_before
+    if all_failed and (detector_failed or reason):
+        msg = f"Could not process any of the {len(failed_assets)} scanned photos."
+        if reason:
+            msg += f" {reason}"
+        raise RuntimeError(msg)
 
     if not manual:
-        next_ts = _advance_ms(latest_ts)
+        next_ts = _safe_next_cursor(assets, failed_assets, last_ts)
         data.save_last_timestamp(next_ts, dd)
         log.info(f"Saved timestamp: {next_ts}")

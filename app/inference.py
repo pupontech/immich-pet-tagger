@@ -18,9 +18,11 @@ import ctypes
 import gc
 import json
 import logging
+import os
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -37,6 +39,8 @@ except OSError:
 
 _lock = threading.Lock()
 _refcount = 0
+
+SCAN_TIMEOUT = int(os.environ.get("SCAN_TIMEOUT", "7200"))
 
 
 def is_active() -> bool:
@@ -71,6 +75,10 @@ def inference_session():
                 log.info("Unloading inference models...")
                 det.stop_workers()
                 emb.stop_workers()
+                try:
+                    emb.save_embed_cache()
+                except Exception as e:
+                    log.warning(f"Could not save embedding cache on teardown: {e}")
                 gc.collect()
                 empty_cache(pick_device())
                 if _libc is not None:
@@ -123,6 +131,23 @@ def run_scan(data_dir: str, *, manual: bool = False, scan_until: str | None = No
     proc.stdin.write(json.dumps(args))
     proc.stdin.close()
 
+    timed_out = threading.Event()
+
+    def watch_timeout():
+        deadline = time.monotonic() + SCAN_TIMEOUT
+        while proc.poll() is None:
+            if time.monotonic() >= deadline:
+                timed_out.set()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return
+            time.sleep(0.5)
+
+    threading.Thread(target=watch_timeout, daemon=True).start()
+
     def watch_cancel():
         while proc.poll() is None:
             if cancel.wait(timeout=0.2):
@@ -168,5 +193,7 @@ def run_scan(data_dir: str, *, manual: bool = False, scan_until: str | None = No
         stderr_thread.join(timeout=5)
 
     if code != 0:
+        if timed_out.is_set():
+            raise RuntimeError(f"scan worker timed out after {SCAN_TIMEOUT} s and was killed")
         raise RuntimeError(result.get("error") or f"scan worker exited with code {code}")
     return result.get("counts", {}), result.get("low_conf", [])

@@ -1,6 +1,6 @@
 services:
   immich-pet-tagger:
-    image: ghcr.io/tedornitier/immich-pet-tagger:cpu  # GPU: use :latest (NVIDIA) or :rocm (AMD)
+    image: ghcr.io/pupontech/immich-pet-tagger:latest  # fork of upstream ghcr.io/tedornitier/immich-pet-tagger (upstream tags: :latest NVIDIA, :rocm AMD, :cpu CPU)
     # build: section below is only needed if you want to build from source instead of pulling the image
     build:
       context: .
@@ -32,12 +32,8 @@ services:
     #           capabilities: [gpu]
     volumes:
       - ./data:/data
-      - model_cache:/root/.cache
     networks:
       - immich_default  # must match the network name below
-
-volumes:
-  model_cache:
 
 networks:
   immich_default:       # set to your Immich Docker network name (docker network ls)

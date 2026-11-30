@@ -8,6 +8,8 @@ import time
 
 import httpx
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 log = logging.getLogger("immich")
 
@@ -28,12 +30,52 @@ def headers() -> dict:
     return {"x-api-key": IMMICH_API_KEY, "Accept": "application/json"}
 
 
+# ---------------------------------------------------------------------------
+# Shared sync HTTP session
+#
+# One thread-safe requests.Session is reused for every sync Immich call (the
+# poller runs many threads in one process). Pooled connections avoid re-
+# handshaking TLS per request, and the adapter retries transient 429/5xx
+# responses on GET/HEAD with backoff.
+# ---------------------------------------------------------------------------
+
+_session: requests.Session | None = None
+_session_lock = threading.Lock()
+
+
+def _make_session() -> requests.Session:
+    sess = requests.Session()
+    adapter = HTTPAdapter(
+        pool_connections=16,
+        pool_maxsize=32,
+        max_retries=Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=[429, 502, 503, 504],
+            allowed_methods=["GET", "HEAD"],
+        ),
+    )
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    return sess
+
+
+def session() -> requests.Session:
+    """Return the shared session, creating it lazily so tests can inject a fake first."""
+    global _session
+    if _session is None:
+        with _session_lock:
+            if _session is None:
+                _session = _make_session()
+    return _session
+
+
 def get_owner_id() -> str | None:
     """Return the user ID of the API key owner, cached after first call."""
     global _owner_id, _owner_warned
     if _owner_id is None:
         try:
-            r = requests.get(f"{IMMICH_URL}/api/users/me", headers=headers(), timeout=10)
+            r = session().get(f"{IMMICH_URL}/api/users/me", headers=headers(), timeout=10)
             if r.status_code == 200:
                 _owner_id = r.json().get("id")
             elif not _owner_warned:
@@ -105,7 +147,7 @@ def resolve_review_tag_id_sync() -> str | None:
         if _review_tag_resolved:
             return _review_tag_id
         try:
-            r = requests.put(
+            r = session().put(
                 f"{IMMICH_URL}/api/tags",
                 json={"tags": [REVIEW_TAG]},
                 headers={**headers(), "Content-Type": "application/json"},
@@ -122,7 +164,10 @@ def resolve_review_tag_id_sync() -> str | None:
 async def resolve_review_tag_id(client: httpx.AsyncClient) -> str | None:
     """Async twin of resolve_review_tag_id_sync, sharing the same cached outcome.
     No lock here: the API routes await face creation one asset at a time, so there
-    is no concurrent first call to collapse."""
+    is no concurrent first call to collapse. Unlike the sync version (which lives
+    only for one short-lived scan subprocess), a failure is NOT cached: the web
+    process is long-lived, so a transient Immich outage must not disable review
+    tagging forever."""
     if not REVIEW_TAG:
         return None
     if _review_tag_resolved:
@@ -139,7 +184,7 @@ async def resolve_review_tag_id(client: httpx.AsyncClient) -> str | None:
         log.warning(f"review tag upsert -> {resp.status_code}: {resp.text[:200]}")
     except Exception as e:
         log.warning(f"review tag upsert failed: {e}")
-    return _remember_review_tag(None)
+    return None
 
 
 def _log_tag_result(asset_id: str, payload) -> None:
@@ -157,7 +202,7 @@ def apply_review_tag_sync(asset_id: str) -> None:
     if not tag_id:
         return
     try:
-        r = requests.put(
+        r = session().put(
             f"{IMMICH_URL}/api/tags/{tag_id}/assets",
             json={"ids": [asset_id]},
             headers={**headers(), "Content-Type": "application/json"},
@@ -246,6 +291,7 @@ async def delete_face(client: httpx.AsyncClient, face_id: str, asset_id: str, un
 
 SEARCH_FILTER_MIN_VERSION = (3, 2, 0)
 _VERSION_RETRY_SECONDS = 60
+MAX_SEARCH_PAGES = 1000
 
 _search_filter: bool | None = None
 _search_filter_failed_at = 0.0
@@ -255,25 +301,23 @@ _search_filter_lock = threading.Lock()
 def uses_search_filter() -> bool:
     """True when the Immich server takes the structured search `filter` (>= 3.2.0).
     A successful answer is cached for the process lifetime. A failed version lookup
-    falls back to the legacy fields (still accepted by every server before v4) and is
-    retried at most once every _VERSION_RETRY_SECONDS."""
+    raises instead of guessing legacy fields: a wrong guess causes an unfiltered
+    search or an infinite page loop on Immich v4, so failing loudly is the only safe
+    option. The failure timestamp is recorded for diagnostics."""
     global _search_filter, _search_filter_failed_at
     if _search_filter is not None:
         return _search_filter
     with _search_filter_lock:
         if _search_filter is not None:
             return _search_filter
-        if _search_filter_failed_at and time.monotonic() - _search_filter_failed_at < _VERSION_RETRY_SECONDS:
-            return False
         try:
-            r = requests.get(f"{IMMICH_URL}/api/server/version", timeout=5)
+            r = session().get(f"{IMMICH_URL}/api/server/version", timeout=5)
             r.raise_for_status()
             v = r.json()
             version = (int(v["major"]), int(v["minor"]), int(v["patch"]))
         except Exception as e:
             _search_filter_failed_at = time.monotonic()
-            log.warning(f"Could not read Immich server version ({e}), using legacy search fields")
-            return False
+            raise RuntimeError(f"Could not determine Immich server version: {e}")
         _search_filter = version >= SEARCH_FILTER_MIN_VERSION
         fmt = "structured search filter" if _search_filter else "legacy search fields"
         log.info(f"Immich server {'.'.join(map(str, version))}: using {fmt}")
@@ -324,7 +368,8 @@ def search_params(
 
 def _search_metadata_pages(params: dict, size: int, label: str):
     """Yield each page's items from /api/search/metadata, oldest first.
-    params comes from search_params(). Raises RuntimeError on a non-200 page."""
+    params comes from search_params(). Raises RuntimeError on a non-200 page, on a
+    repeated cursor (filter pagination), or after MAX_SEARCH_PAGES pages."""
     url = f"{IMMICH_URL}/api/search/metadata"
     hdrs = {**headers(), "Content-Type": "application/json"}
     use_filter = uses_search_filter()
@@ -335,12 +380,15 @@ def _search_metadata_pages(params: dict, size: int, label: str):
         body = {**params, "size": size, "order": "asc"}
     page = 1
     cursor = None
+    seen_cursors: set = set()
     while True:
+        if page > MAX_SEARCH_PAGES:
+            raise RuntimeError(f"{label}: exceeded {MAX_SEARCH_PAGES} pages; aborting to avoid an infinite loop")
         if use_filter:
             req = {**body, "cursor": cursor} if cursor else body
         else:
             req = {**body, "page": page}
-        r = requests.post(url, json=req, headers=hdrs, timeout=30)
+        r = session().post(url, json=req, headers=hdrs, timeout=30)
         if r.status_code != 200:
             raise RuntimeError(f"{label}: HTTP {r.status_code} on page {page}: {r.text[:200]}")
         data = r.json()
@@ -351,6 +399,9 @@ def _search_metadata_pages(params: dict, size: int, label: str):
             cursor = block.get("nextCursor") if isinstance(block, dict) else None
             if not cursor:
                 break
+            if cursor in seen_cursors:
+                raise RuntimeError(f"{label}: Immich repeated cursor {cursor!r}; aborting to avoid an infinite loop")
+            seen_cursors.add(cursor)
         elif len(items) < size:
             break
         page += 1
@@ -422,7 +473,7 @@ def _fetch_assets(query: dict, ts_field: str, label: str, extra_field: str | Non
 def fetch_face_id_for_person(asset_id: str, person_id: str) -> str | None:
     """Return the face_id on asset_id that belongs to person_id, or None."""
     try:
-        r = requests.get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
+        r = session().get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
         if r.status_code == 200:
             for face in r.json():
                 if (face.get("person") or {}).get("id") == person_id:
@@ -435,7 +486,7 @@ def fetch_face_id_for_person(asset_id: str, person_id: str) -> str | None:
 def fetch_asset_face_person_ids(asset_id: str) -> set[str]:
     """Return set of person_ids already assigned as faces on this asset."""
     try:
-        r = requests.get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
+        r = session().get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
         if r.status_code != 200 or not isinstance(r.json(), list):
             return set()
         return {str(f["person"]["id"]) for f in r.json() if (f.get("person") or {}).get("id")}
@@ -454,7 +505,7 @@ def post_face_sync(asset_id: str, person_id: str, bbox_norm=None, img_size=None)
         bx, by, bw, bh = 0, 0, FACE_BOX_SIZE, FACE_BOX_SIZE
         iw, ih = FACE_BOX_SIZE, FACE_BOX_SIZE
     try:
-        r = requests.post(
+        r = session().post(
             f"{IMMICH_URL}/api/faces",
             json={"assetId": asset_id, "personId": person_id,
                   "width": bw, "height": bh,
@@ -467,7 +518,7 @@ def post_face_sync(asset_id: str, person_id: str, bbox_norm=None, img_size=None)
             log.warning(f"post_face {asset_id} -> {r.status_code}: {r.text[:200]}")
             return None
         apply_review_tag_sync(asset_id)
-        fr = requests.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id}, timeout=15)
+        fr = session().get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id}, timeout=15)
         if fr.status_code == 200:
             for face in fr.json():
                 if (face.get("person") or {}).get("id") == person_id:

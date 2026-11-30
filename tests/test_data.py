@@ -167,3 +167,86 @@ def test_load_pet_asset_ids_deduplicates(tmp_path):
     data.save_pet_refs("cat", refs, tmp_path)
     result = data.load_pet_asset_ids("cat", tmp_path)
     assert result == ["a1", "a2"]
+
+
+# ---------------------------------------------------------------------------
+# _atomic_write
+# ---------------------------------------------------------------------------
+
+def test_atomic_write_leaves_no_temp_files(tmp_path):
+    path = tmp_path / "config.json"
+    data._atomic_write(path, '{"a": 1}')
+    assert path.read_text() == '{"a": 1}'
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+def test_atomic_write_concurrent_no_collision(tmp_path):
+    import threading
+    path = tmp_path / "x.txt"
+    errors = []
+
+    def write(i):
+        try:
+            data._atomic_write(path, f"line{i}\n")
+        except Exception as e:  # pragma: no cover - only on regression
+            errors.append(e)
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert path.exists()
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == []
+
+
+# ---------------------------------------------------------------------------
+# low_confidence persistence
+# ---------------------------------------------------------------------------
+
+def test_load_low_confidence_missing(tmp_path):
+    assert data.load_low_confidence(tmp_path) == []
+
+
+def test_save_and_load_low_confidence_roundtrip(tmp_path):
+    items = [
+        {"asset_id": "a1", "bbox": None, "pet_name": "Rex", "prob": 0.5, "date": "2026-01-01"},
+        {"asset_id": "a2", "bbox": [0.1, 0.2, 0.3, 0.4], "pet_name": "Rex", "prob": 0.6, "date": "2026-01-02"},
+    ]
+    data.save_low_confidence(items, tmp_path)
+    assert data.load_low_confidence(tmp_path) == items
+
+
+def test_save_low_confidence_dedupes_on_asset_and_bbox(tmp_path):
+    items = [
+        {"asset_id": "a1", "bbox": [0.1, 0.1, 0.5, 0.5], "prob": 0.5},
+        {"asset_id": "a1", "bbox": [0.100001, 0.1, 0.5, 0.5], "prob": 0.9},
+    ]
+    data.save_low_confidence(items, tmp_path)
+    loaded = data.load_low_confidence(tmp_path)
+    assert len(loaded) == 1
+    assert loaded[0]["prob"] == 0.5
+
+
+def test_merge_low_confidence_keeps_first_and_orders(tmp_path):
+    existing = [{"asset_id": "a1", "bbox": None}]
+    new = [{"asset_id": "a1", "bbox": None}, {"asset_id": "a2", "bbox": None}]
+    merged = data.merge_low_confidence(existing, new)
+    assert merged == [{"asset_id": "a1", "bbox": None}, {"asset_id": "a2", "bbox": None}]
+
+
+def test_save_low_confidence_caps_newest(tmp_path):
+    items = [{"asset_id": f"a{i}", "bbox": None} for i in range(600)]
+    data.save_low_confidence(items, tmp_path)
+    loaded = data.load_low_confidence(tmp_path)
+    assert len(loaded) == data.LOW_CONFIDENCE_CAP
+    assert loaded[0]["asset_id"] == "a100"
+    assert loaded[-1]["asset_id"] == "a599"
+
+
+def test_load_low_confidence_corrupted(tmp_path):
+    (tmp_path / "low_confidence.json").write_text("{broken")
+    assert data.load_low_confidence(tmp_path) == []

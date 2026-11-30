@@ -41,12 +41,15 @@ async function refreshState() {
     immichUrl = cfg.immich_external_url.replace(/\/$/, '');
     const banner = document.getElementById('modelsBanner');
     if (cfg.models_error) {
-      banner.innerHTML = '<strong>Model load failed.</strong> ' + cfg.models_error + ' On first use, yolov8n.pt (~6 MB) and the CLIP model (~350 MB) are downloaded. Ensure the container has internet access, then retry. To use offline, copy the model files to the data volume (see README).';
+      banner.innerHTML = '<strong>Model load failed.</strong> ' + escapeHtml(cfg.models_error) + ' On first use, yolov8n.pt (~6 MB) and the CLIP model (~350 MB) are downloaded. Ensure the container has internet access, then retry. To use offline, copy the model files to the data volume (see README).';
       banner.classList.add('visible');
     } else {
       banner.classList.remove('visible');
     }
-  } catch(e) {}
+  } catch(e) {
+    console.warn('Config fetch failed:', e);
+    toast('Could not load configuration: ' + e.message, 'error');
+  }
   await loadPets();
   loadNegatives();
   loadIgnored();
@@ -77,7 +80,7 @@ function renderSidebar() {
   }
   el.innerHTML = pets.map(p => `
     <div class="pet-item ${activePet?.name === p.name ? 'active' : ''}" data-name="${escapeHtml(p.name)}" onclick="selectPet(this.dataset.name)">
-      <div class="pet-avatar">${p.person_id ? `<img src="/api/person-thumb/${p.person_id}" onerror="this.parentElement.textContent=initials(this.parentElement.parentElement.dataset.name)" alt="">` : initials(p.name)}</div>
+      <div class="pet-avatar">${p.person_id ? `<img src="/api/person-thumb/${p.person_id}" onerror="this.parentElement.textContent=initials(this.parentElement.parentElement.dataset.name)" alt="">` : escapeHtml(initials(p.name))}</div>
       <div class="pet-info">
         <div class="pet-name">${escapeHtml(p.name)}</div>
         <div class="pet-count">${p.ref_count} ref${p.ref_count !== 1 ? 's' : ''}</div>
@@ -179,7 +182,7 @@ function pollProgress(url, gen) {
 
 // Centered empty state for the results grid. With a title it also gets the paw icon.
 function emptyState(title, sub) {
-  return `<div class="empty" style="grid-column:1/-1;height:200px;">${title ? `<div class="empty-icon">🐾</div><div class="empty-title">${title}</div>` : ''}<div class="empty-sub">${sub}</div></div>`;
+  return `<div class="empty" style="grid-column:1/-1;height:200px;">${title ? `<div class="empty-icon">🐾</div><div class="empty-title">${escapeHtml(title)}</div>` : ''}<div class="empty-sub">${escapeHtml(sub)}</div></div>`;
 }
 
 // Every finder starts here. mode is 'suggest' | 'borderline' | 'negCandidates' | 'lowConf' |
@@ -335,7 +338,7 @@ function renderPhotoItems(a, thr) {
     const bboxAttr = bbox ? `data-bbox='${JSON.stringify(bbox)}'` : '';
     return `<div class="photo-thumb" id="th-${key}" data-asset-id="${a.id}" ${cropIdxAttr} ${bboxAttr}
       onclick="toggleSelect(event,'${key}')" title="${escapeHtml(title)}">
-      <img src="${src}" loading="lazy" onerror="this.src='data:image/svg+xml,<svg/>'">
+      <img src="${src}" loading="lazy" onerror="this.style.visibility='hidden'">
       <a class="photo-open" href="${immichUrl}/photos/${a.id}" target="_blank" rel="noopener" onclick="event.stopPropagation()">⤢</a>
       <div class="photo-check">✓</div>
       ${badge}
@@ -582,6 +585,25 @@ function updateSelUI() {
   document.getElementById('petBtns').style.display = showPets ? 'flex' : 'none';
   document.getElementById('ignoreBtn').style.display = n ? '' : 'none';
   document.getElementById('addNegBtn').style.display = n ? '' : 'none';
+  const hasThumbs = document.querySelectorAll('#photoGrid .photo-thumb').length > 0;
+  document.getElementById('selectAllBtn').style.display = hasThumbs ? '' : 'none';
+  document.getElementById('clearSelBtn').style.display = n ? '' : 'none';
+}
+
+function selectAllVisible() {
+  document.querySelectorAll('#photoGrid .photo-thumb').forEach(el => {
+    if (el.classList.contains('is-ref') || el.classList.contains('is-neg')) return;
+    const key = el.id.slice(3);
+    if (!selectedCrops.has(key)) { selectedCrops.set(key, getCropData(el)); el.classList.add('selected'); }
+  });
+  updateSelUI();
+}
+
+function clearSelection() {
+  selectedCrops.forEach((_, key) => document.getElementById('th-' + key)?.classList.remove('selected'));
+  selectedCrops.clear();
+  lastClickedKey = null;
+  updateSelUI();
 }
 
 async function ignoreSelected() {
@@ -621,12 +643,14 @@ async function loadTileList(kind) {
   const grid = document.getElementById('listGrid');
   try {
     const d = await api(L.path);
+    // The user navigated away from this list while the request was in flight: don't
+    // mutate shared state (negEntries, listCounts) or paint for a list that's gone.
+    if (activeList !== kind) return;
     const assets = L.newestFirst ? [...d.assets].reverse() : d.assets;
     L.onLoad?.(d.assets);
     listCounts[kind] = d.assets.length;
     renderListRows();
     if (L.clearBtn) document.getElementById(L.clearBtn).style.display = d.assets.length ? '' : 'none';
-    if (activeList !== kind) return;
     document.getElementById('listViewBtn').textContent = `${L.title} (${d.assets.length})`;
     if (!assets.length) { grid.innerHTML = L.empty ? `<div class="tile-empty">${L.empty}</div>` : ''; return; }
     renderTileGrid(grid, assets, a => `removeTile('${kind}','${a.id}','${L.removeQuery ? L.removeQuery(a) : ''}')`);
@@ -636,8 +660,29 @@ async function loadTileList(kind) {
   }
 }
 
-function loadNegatives() { return loadTileList('neg'); }
-function loadIgnored() { return loadTileList('ignored'); }
+// Refresh the "not a pet" entries and sidebar count even when the list isn't the active
+// one (e.g. after adding negatives from a results grid), then re-render the list itself
+// if it happens to be open. Kept separate from loadTileList so the active-list guard
+// there doesn't skip the negEntries refresh the results grids depend on.
+async function loadNegatives() {
+  try {
+    const d = await api('/api/negatives');
+    negEntries = d.assets.map(a => ({ asset_id: a.id, bbox: a.bbox ?? null }));
+    listCounts['neg'] = d.assets.length;
+    renderListRows();
+    markNegTiles();
+  } catch(e) { console.warn('loadNegatives:', e); }
+  if (activeList === 'neg') await loadTileList('neg');
+}
+
+async function loadIgnored() {
+  try {
+    const d = await api('/api/skipped');
+    listCounts['ignored'] = d.assets.length;
+    renderListRows();
+  } catch(e) { console.warn('loadIgnored:', e); }
+  if (activeList === 'ignored') await loadTileList('ignored');
+}
 
 async function removeTile(kind, id, query = '') {
   const L = TILE_LISTS[kind];
@@ -730,7 +775,12 @@ function fmtDate(iso) {
 
 function prefillScanUntil() {
   const el = document.getElementById('scanUntil');
-  if (!el.value) el.value = new Date().toISOString().slice(0, 10);
+  if (!el.value) {
+    // Format the local date (not UTC) so the default "until" matches the user's calendar.
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    el.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
 }
 
 async function loadScanResult() {
@@ -798,7 +848,7 @@ function showScanResult(r) {
     return;
   }
   if (r.status === 'error') {
-    el.innerHTML = `<div class="scan-result-header">Scan failed</div><div style="font-size:11px;color:var(--danger);margin-top:4px;">${r.error || ''}</div>`;
+    el.innerHTML = `<div class="scan-result-header">Scan failed</div><div style="font-size:11px;color:var(--danger);margin-top:4px;">${escapeHtml(r.error || '')}</div>`;
     return;
   }
   if (r.counts) {
@@ -850,7 +900,7 @@ function renderScanLowConfFilterBtns() {
   const petNames = pets.map(p => p.name).filter(n => counts.has(n));
   el.innerHTML = [
     `<button class="btn ${scanLowConfFilter === null ? 'btn-primary' : ''}" data-filter-pet="">All (${scanLowConfAssets.length})</button>`,
-    ...petNames.map(n => `<button class="btn ${scanLowConfFilter === n ? 'btn-primary' : ''}" data-filter-pet="${n}">${n} (${counts.get(n)})</button>`)
+    ...petNames.map(n => `<button class="btn ${scanLowConfFilter === n ? 'btn-primary' : ''}" data-filter-pet="${escapeHtml(n)}">${escapeHtml(n)} (${counts.get(n)})</button>`)
   ].join('');
   [...el.children].forEach(btn => { btn.onclick = () => { scanLowConfFilter = btn.dataset.filterPet || null; renderScanLowConfFilterBtns(); renderScanLowConf(); }; });
   el.style.display = petNames.length > 1 ? 'flex' : 'none';
@@ -878,15 +928,21 @@ function renderScanLowConf() {
 }
 
 async function applyTimestamp() {
+  const btn = document.getElementById('scanBtn');
+  if (btn.disabled) return;
   const val = document.getElementById('scanDate').value;
   if (!val) { toast('Pick a date first', 'error'); return; }
   const untilVal = document.getElementById('scanUntil').value || null;
+  if (untilVal && untilVal < val) { toast('"Until" must be on or after "From"', 'error'); return; }
+  btn.disabled = true; btn.textContent = 'Scanning…';
   try {
     await api('/api/scan', { method: 'POST', body: { scan_since: val, scan_until: untilVal } });
     showScanResult({ status: 'running' });
     pollScanResult();
   } catch(e) {
     toast(e.message, 'error');
+  } finally {
+    btn.disabled = false; btn.textContent = 'Scan';
   }
 }
 
@@ -914,6 +970,8 @@ function openAddPet() {
 function closeModal() { document.getElementById('addPetModal').classList.remove('open'); clearModalError('addPetError'); }
 
 async function submitAddPet() {
+  const btn = document.getElementById('addPetSubmit');
+  if (btn.disabled) return;
   clearModalError('addPetError');
   const name = document.getElementById('petName').value.trim();
   if (!name) { modalError('addPetError', 'Name cannot be empty'); return; }
@@ -925,6 +983,7 @@ async function submitAddPet() {
   if (sinceRaw && !dateRe.test(sinceRaw)) { modalError('addPetError', 'Invalid "since" date'); return; }
   if (untilRaw && !dateRe.test(untilRaw)) { modalError('addPetError', 'Invalid "until" date'); return; }
   if (sinceRaw && untilRaw && sinceRaw > untilRaw) { modalError('addPetError', '"Since" must be before "until"'); return; }
+  btn.disabled = true; btn.textContent = 'Creating…';
   try {
     await api('/api/pets', { method: 'POST', body: { name, description, since: sinceRaw || null, until: untilRaw || null } });
     closeModal();
@@ -932,6 +991,7 @@ async function submitAddPet() {
     await selectPet(name);
     toast(`Created ${name}`, 'success');
   } catch(e) { toast('Error: ' + e.message, 'error'); }
+  finally { btn.disabled = false; btn.textContent = 'Create'; }
 }
 
 let _petToEdit = null;
@@ -950,6 +1010,8 @@ function closeEditModal() { document.getElementById('editPetModal').classList.re
 
 async function submitEditPet() {
   if (!_petToEdit) return;
+  const btn = document.getElementById('editPetSubmit');
+  if (btn.disabled) return;
   const prevActiveName = activePet?.name;
   clearModalError('editPetError');
   const name = document.getElementById('editPetName').value.trim();
@@ -962,6 +1024,7 @@ async function submitEditPet() {
   if (sinceRaw && !dateRe.test(sinceRaw)) { modalError('editPetError', 'Invalid "since" date'); return; }
   if (untilRaw && !dateRe.test(untilRaw)) { modalError('editPetError', 'Invalid "until" date'); return; }
   if (sinceRaw && untilRaw && sinceRaw > untilRaw) { modalError('editPetError', '"Since" must be before "until"'); return; }
+  btn.disabled = true; btn.textContent = 'Saving…';
   try {
     await api(`/api/pets/${encodeURIComponent(_petToEdit)}`, { method: 'PATCH', body: { name, description, since: sinceRaw || null, until: untilRaw || null } });
     const editedName = _petToEdit;
@@ -977,6 +1040,7 @@ async function submitEditPet() {
     }
     toast('Saved', 'success');
   } catch(e) { toast('Error: ' + e.message, 'error'); }
+  finally { btn.disabled = false; btn.textContent = 'Save'; }
 }
 
 let _petToDelete = null;
@@ -1038,7 +1102,7 @@ async function openImportPet() {
     _allImportPeople = d.people || [];
     renderImportPeople(_allImportPeople);
   } catch(e) {
-    document.getElementById('importPeopleGrid').innerHTML = `<div class="empty" style="grid-column:1/-1;padding:24px;"><div class="empty-sub">${e.message}</div></div>`;
+    document.getElementById('importPeopleGrid').innerHTML = `<div class="empty" style="grid-column:1/-1;padding:24px;"><div class="empty-sub">${escapeHtml(e.message)}</div></div>`;
   }
 }
 
@@ -1123,6 +1187,13 @@ document.getElementById('editPetModal').addEventListener('click', function(e) { 
 document.getElementById('deletePetModal').addEventListener('click', function(e) { if (e.target === this) closeDeleteModal(); });
 document.getElementById('importPickerModal').addEventListener('click', function(e) { if (e.target === this) closeImportPicker(); });
 document.getElementById('importDetailModal').addEventListener('click', function(e) { if (e.target === this) closeImportDetail(); });
+
+// Global Escape closes whichever modal is open (each closer is a no-op when its modal is closed).
+document.addEventListener('keydown', function(e) {
+  if (e.key !== 'Escape') return;
+  closeModal(); closeEditModal(); closeDeleteModal();
+  closeImportPicker(); closeImportDetail(); closeAddById();
+});
 
 // ---------------------------------------------------------------------------
 // Init

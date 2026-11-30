@@ -32,7 +32,7 @@
           <span>Until</span><input type="date" id="scanUntil">
         </div>
         <div class="scan-row">
-          <button class="btn" style="font-size:11px; padding:5px 10px; flex:1;" onclick="applyTimestamp()">Scan</button>
+          <button class="btn" id="scanBtn" style="font-size:11px; padding:5px 10px; flex:1;" onclick="applyTimestamp()">Scan</button>
           <button class="btn btn-danger" id="stopScanBtn" style="font-size:11px; padding:5px 10px; display:none;" onclick="stopScan()">Stop</button>
         </div>
       </div>
@@ -68,6 +68,8 @@
                 <button class="btn" onclick="changeTileSize(40)">+</button>
               </div>
               <span id="selCount" style="font-size:12px; color:var(--text3);"></span>
+              <button class="btn btn-sm" id="selectAllBtn" onclick="selectAllVisible()" style="display:none" title="Select every selectable photo in this view">Select all</button>
+              <button class="btn btn-sm" id="clearSelBtn" onclick="clearSelection()" style="display:none" title="Clear the current selection">Clear</button>
               <div class="pet-btns" id="petBtns"></div>
               <button class="btn" id="ignoreBtn" onclick="ignoreSelected()" style="display:none" title="Blurry, distant, another person or animal visible alongside your pet, or a look-alike that is not yours. Ignored photos won't appear again.">Ignore</button>
               <button class="btn btn-danger" id="addNegBtn" onclick="addSelectedAsNegatives()" style="display:none" title="Photos that could confuse the classifier. Empty rooms, other species, ambiguous shots. Around 50 is enough.">Not a pet</button>
@@ -82,8 +84,8 @@
 </div>
 
 <div class="modal-backdrop" id="addPetModal">
-  <div class="modal">
-    <h2>Add a pet</h2>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="addPetModalTitle">
+    <h2 id="addPetModalTitle">Add a pet</h2>
     <div class="field">
       <label>Name</label>
       <input type="text" id="petName" placeholder="Luna" onkeydown="if(event.key==='Enter') submitAddPet()">
@@ -106,14 +108,14 @@
     <div class="modal-error" id="addPetError"></div>
     <div class="modal-actions">
       <button class="btn" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="submitAddPet()">Create</button>
+      <button class="btn btn-primary" id="addPetSubmit" onclick="submitAddPet()">Create</button>
     </div>
   </div>
 </div>
 
 <div class="modal-backdrop" id="editPetModal">
-  <div class="modal">
-    <h2>Edit pet</h2>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="editPetModalTitle">
+    <h2 id="editPetModalTitle">Edit pet</h2>
     <div class="field">
       <label>Name</label>
       <input type="text" id="editPetName" placeholder="Luna" onkeydown="if(event.key==='Enter') submitEditPet()">
@@ -136,14 +138,14 @@
     <div class="modal-error" id="editPetError"></div>
     <div class="modal-actions">
       <button class="btn" onclick="closeEditModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="submitEditPet()">Save</button>
+      <button class="btn btn-primary" id="editPetSubmit" onclick="submitEditPet()">Save</button>
     </div>
   </div>
 </div>
 
 <div class="modal-backdrop" id="deletePetModal">
-  <div class="modal modal-wide">
-    <h2>Delete pet</h2>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="deletePetModalTitle">
+    <h2 id="deletePetModalTitle">Delete pet</h2>
     <div class="modal-warning" id="deleteWarningText"></div>
     <div style="font-size:12px; color:var(--text2); margin-bottom:8px;" id="deleteLocalOnlyText"></div>
     <div style="font-size:12px; color:var(--text2); margin-bottom:8px;" id="resetImmichText"></div>
@@ -162,8 +164,8 @@
 </div>
 
 <div class="modal-backdrop" id="importPickerModal">
-  <div class="modal modal-wide">
-    <h2>Import from Immich</h2>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="importPickerModalTitle">
+    <h2 id="importPickerModalTitle">Import from Immich</h2>
     <div class="field" style="margin-bottom:10px;">
       <input type="text" id="importSearch" placeholder="Filter by name…" oninput="filterImportPeople()">
     </div>
@@ -178,8 +180,8 @@
 </div>
 
 <div class="modal-backdrop" id="importDetailModal">
-  <div class="modal">
-    <h2>Import pet</h2>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="importDetailModalTitle">
+    <h2 id="importDetailModalTitle">Import pet</h2>
     <div class="field">
       <label>Name</label>
       <input type="text" id="importPetName" disabled>
@@ -208,7 +210,7 @@
 </div>
 
 <div class="modal-backdrop" id="addByIdModal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="addByIdTitle">
     <h2 id="addByIdTitle">Add by ID or link</h2>
     <div class="field">
       <label id="addByIdLabel">Immich photo link or asset ID</label>

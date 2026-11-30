@@ -2,6 +2,9 @@
 
 import json
 import logging
+import os
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,9 +12,31 @@ log = logging.getLogger("data")
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent,
+        prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    )
+    try:
+        with tmp:
+            tmp.write(text)
+        # On Windows, concurrent os.replace() to the same destination can transiently
+        # raise PermissionError while the target is locked by another thread's replace.
+        last_exc: Exception | None = None
+        for _ in range(5):
+            try:
+                os.replace(tmp.name, path)
+                break
+            except PermissionError as e:
+                last_exc = e
+                time.sleep(0.01)
+        else:
+            raise last_exc
+    except Exception:
+        try:
+            os.remove(tmp.name)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -224,3 +249,50 @@ def write_poll_status(data_dir: Path, payload: dict) -> None:
         _atomic_write(data_dir / "last_poll_status.json", json.dumps(payload))
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Low-confidence review queue
+# ---------------------------------------------------------------------------
+
+LOW_CONFIDENCE_CAP = 500
+
+
+def load_low_confidence(data_dir: Path) -> list[dict]:
+    """Return the persisted low-confidence review queue (newest last), or [] if absent."""
+    path = data_dir / "low_confidence.json"
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        log.error(f"Corrupted {path}, returning empty low-confidence queue: {e}")
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict) and item.get("asset_id")]
+
+
+def merge_low_confidence(existing: list[dict], new: list[dict]) -> list[dict]:
+    """existing followed by new, deduped on (asset_id, bbox), keeping first occurrences."""
+    seen: set = set()
+    out = []
+    for item in list(existing) + list(new):
+        if not isinstance(item, dict) or not item.get("asset_id"):
+            continue
+        key = crop_entry_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def save_low_confidence(items: list[dict], data_dir: Path) -> None:
+    """Persist the low-confidence queue, deduped on (asset_id, bbox) and capped at the
+    newest LOW_CONFIDENCE_CAP entries."""
+    merged = merge_low_confidence([], items)
+    if len(merged) > LOW_CONFIDENCE_CAP:
+        merged = merged[-LOW_CONFIDENCE_CAP:]
+    data_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(data_dir / "low_confidence.json", json.dumps(merged, indent=2))

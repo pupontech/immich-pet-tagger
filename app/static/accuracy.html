@@ -1,7 +1,8 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tagging accuracy</title>
 <style>
   body { font-family: -apple-system, Segoe UI, sans-serif; background:#111; color:#eee; margin:0; padding:24px; }
@@ -55,6 +56,25 @@
   .curve-hint { font-size:10px; color:#888; margin-top:2px; }
   .curve-readout { font-size:12px; color:#ccc; margin-top:6px; }
   .curve-readout b { color:#fff; }
+  .curve-reco { margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .reco-btn { font-size:11px; padding:2px 8px; background:#1f2733; border:1px solid #3a4a63; color:#9cc4ff; border-radius:3px; cursor:pointer; }
+  .reco-btn:hover { border-color:#6cf; color:#d5e6ff; }
+  .reco-note { font-size:10px; color:#888; }
+  .card { position:relative; }
+  .card a { display:block; text-decoration:none; }
+  .card .actions { display:flex; gap:4px; flex-wrap:wrap; justify-content:center; margin-top:3px; }
+  .card .qa { font-size:10px; padding:1px 5px; border-radius:3px; border:1px solid #444; background:#1a1a1a; color:#aaa; cursor:pointer; }
+  .card .qa:hover { border-color:#6cf; color:#9cc4ff; }
+  .card .qa.done { border-color:#3da87a; color:#3da87a; }
+  .card .qa:disabled { opacity:0.6; cursor:wait; }
+  .toast { position:fixed; bottom:20px; right:20px; background:#1a1a1a; border:1px solid #3a4a63; color:#eee; padding:8px 14px; border-radius:6px; font-size:12px; z-index:200; opacity:0; transform:translateY(8px); transition:all 0.2s; pointer-events:none; }
+  .toast.show { opacity:1; transform:translateY(0); }
+  @media (max-width: 768px) {
+    body { padding:16px; }
+    .grid { grid-template-columns:repeat(auto-fill, 100px); }
+    .card img { width:100px; height:100px; }
+    form { align-items:stretch; }
+  }
 </style>
 </head>
 <body>
@@ -82,6 +102,7 @@
 <div id="download"></div>
 <p class="legend-note">Thumbnail badge: a number like "YOLO 0.68" means the detector found the pet at that confidence; "fallback" means the detector failed and the whole photo was scored instead.</p>
 <div id="sections"></div>
+<div id="toast" class="toast"></div>
 <script>
 const statusEl = document.getElementById('status');
 const sections = document.getElementById('sections');
@@ -90,6 +111,19 @@ const configEl = document.getElementById('configLine');
 const statsEl = document.getElementById('statsTable');
 const curveEl = document.getElementById('curveSection');
 const overallEl = document.getElementById('overallSummary');
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
+}
 
 const BENCHMARK_BUCKETS = ['yolo', 'fallback', 'video_yolo', 'video_fallback'];
 
@@ -129,6 +163,7 @@ const SWEEP_MIN = 0.3;   // matches the backend's SWEEP_SCORE_FLOOR, scores belo
 const SWEEP_MAX = 0.99;
 const SWEEP_STEP = 0.01;
 const DEFAULT_THRESHOLD = 0.8;
+const PAD_R = 34;        // shared right padding so chart rendering and click hit-testing agree
 
 const TIER_META = [
   {key: 'yolo', label: 'YOLO detected', buckets: ['yolo', 'video_yolo']},
@@ -137,6 +172,7 @@ const TIER_META = [
 
 let lastResult = null;   // raw {config, curve} from the server/import
 let tierThresholds = {yolo: DEFAULT_THRESHOLD, fallback_bucket: DEFAULT_THRESHOLD};
+const collapsedPets = new Set();  // keys ("<section title>|<pet>") the user has collapsed
 
 function mergeCurveItems(curve, buckets) {
   const gt = [], extra = [];
@@ -189,7 +225,7 @@ function _axisRange(vals) {
 }
 
 function chartSvg(tier, points, threshold) {
-  const w = 400, h = 140, padL = 30, padR = 34, padT = 8, padB = 18;
+  const w = 400, h = 140, padL = 30, padR = PAD_R, padT = 8, padB = 18;
   const plotW = w - padL - padR, plotH = h - padT - padB;
   const xForT = t => padL + (t - SWEEP_MIN) / (SWEEP_MAX - SWEEP_MIN) * plotW;
   // Recall and false-positive rate live on separate y-scales, each zoomed to its own
@@ -225,6 +261,23 @@ function nearestPoint(points, t) {
   return points.find(p => Math.abs(p.t - tt) < 1e-9) || points[points.length - 1];
 }
 
+// Recommended operating points for a bucket: the threshold maximizing F1, and the
+// highest-recall threshold whose false-positive rate stays within 2%.
+function recommendedThresholds(points) {
+  let bestF1 = null, bestF1T = null, bestRecall = null, bestRecallT = null;
+  for (const p of points) {
+    if (p.gtTotal === 0 || p.recall === null) continue;
+    // F1 = 2*gtHit / (gtTotal + extraCount + gtHit), derived from recall and precision.
+    let f1 = 0;
+    if (p.gtHit > 0) f1 = 2 * p.gtHit / (p.gtTotal + p.extraCount + p.gtHit);
+    if (bestF1 === null || f1 > bestF1) { bestF1 = f1; bestF1T = p.t; }
+    if (p.extraRate !== null && p.extraRate <= 2) {
+      if (bestRecall === null || p.recall > bestRecall) { bestRecall = p.recall; bestRecallT = p.t; }
+    }
+  }
+  return { bestF1T, bestRecallT };
+}
+
 // The threshold <input> for each tier is created once per result (buildCurveCards)
 // and never replaced afterward, only its sibling chart/readout are, so typing in it
 // doesn't lose focus or cursor position on every keystroke.
@@ -234,19 +287,25 @@ function buildCurveCards(curve) {
     <div class="curve-wrap">${TIER_META.map(meta => `
       <div class="curve-card" data-tier="${meta.key}">
         <h4>${meta.label}</h4>
-        <label class="field">CLIP threshold <input type="number" id="th_${meta.key}" min="0.01" max="1" step="0.01" value="${tierThresholds[meta.key]}"></label>
+        <label class="field">CLIP threshold <input type="number" id="th_${meta.key}" min="${SWEEP_MIN}" max="${SWEEP_MAX}" step="${SWEEP_STEP}" value="${tierThresholds[meta.key]}"></label>
         <div class="chart-holder"></div>
         <div class="curve-legend"><span class="recall">solid: recall %</span> &nbsp; <span class="extra">dashed: false positive rate %</span></div>
         <div class="curve-hint">Click anywhere on the chart to set this threshold.</div>
         <div class="curve-readout"></div>
+        <div class="curve-reco"></div>
       </div>`).join('')}</div>`;
 
   for (const meta of TIER_META) {
     const card = curveEl.querySelector(`.curve-card[data-tier="${meta.key}"]`);
     const input = card.querySelector(`#th_${meta.key}`);
     input.addEventListener('input', () => {
-      const v = parseFloat(input.value);
-      if (!isNaN(v)) { tierThresholds[meta.key] = v; renderDerived(); }
+      clearTimeout(input._debounce);
+      input._debounce = setTimeout(() => {
+        const v = parseFloat(input.value);
+        if (isNaN(v)) return;
+        tierThresholds[meta.key] = Math.min(SWEEP_MAX, Math.max(SWEEP_MIN, v));
+        renderDerived();
+      }, 120);
     });
   }
 }
@@ -265,7 +324,7 @@ function updateCurveCard(meta, curve) {
     const rect = target.getBoundingClientRect();
     const viewBox = target.viewBox.baseVal;
     const xInSvg = (e.clientX - rect.left) / rect.width * viewBox.width;
-    const padL = 30, padR = 30, w = 400;
+    const padL = 30, padR = PAD_R, w = 400;
     const frac = Math.min(Math.max((xInSvg - padL) / (w - padL - padR), 0), 1);
     const t = Math.round((SWEEP_MIN + frac * (SWEEP_MAX - SWEEP_MIN)) * 100) / 100;
     tierThresholds[meta.key] = t;
@@ -278,6 +337,29 @@ function updateCurveCard(meta, curve) {
     ? `At <b>${p.t.toFixed(2)}</b>: recall <b>${p.recall.toFixed(1)}%</b>, false positive rate <b>${p.extraRate.toFixed(1)}%</b>.`
     : `No ground truth in this bucket.`;
   card.querySelector('.curve-readout').innerHTML = readout;
+
+  // Recommended operating points: clickable, one-click apply.
+  const { bestF1T, bestRecallT } = recommendedThresholds(points);
+  const reco = card.querySelector('.curve-reco');
+  if (reco) {
+    if (bestF1T === null && bestRecallT === null) {
+      reco.innerHTML = '<span class="reco-note">No ground truth in this bucket to recommend against.</span>';
+    } else {
+      const btns = [];
+      if (bestF1T !== null) btns.push(`<button class="reco-btn" data-t="${bestF1T.toFixed(2)}">Best F1: ${bestF1T.toFixed(2)}</button>`);
+      if (bestRecallT !== null) btns.push(`<button class="reco-btn" data-t="${bestRecallT.toFixed(2)}">≤2% FP: ${bestRecallT.toFixed(2)}</button>`);
+      reco.innerHTML = btns.join('');
+      reco.querySelectorAll('.reco-btn').forEach(b => {
+        b.addEventListener('click', () => {
+          const t = parseFloat(b.dataset.t);
+          if (isNaN(t)) return;
+          tierThresholds[meta.key] = Math.min(SWEEP_MAX, Math.max(SWEEP_MIN, t));
+          card.querySelector(`#th_${meta.key}`).value = t.toFixed(2);
+          renderDerived();
+        });
+      });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -295,7 +377,7 @@ const STATS_COLUMNS = [
   {label: 'FP rate', key: 'extra_rate_pct', title: 'False positive / Ground truth, for comparing buckets of different sizes'},
   {label: 'Recall', key: 'recall_pct', title: 'Correct / Ground truth: the percent of your real tags the model would also catch'},
 ];
-let statsSort = {key: 'bucket', dir: 1};
+let statsSort = {key: 'pet', dir: 1};
 
 function statsRowValue(s, key) {
   const parts = bucketParts(s.bucket);
@@ -342,7 +424,7 @@ function renderStats(stats) {
     <tr>
       <td>${parts.type}</td>
       <td>${parts.yolo}</td>
-      <td>${s.pet}</td>
+      <td>${escapeHtml(s.pet)}</td>
       <td>${s.gt}</td>
       <td>${s.correct}</td>
       <td>${s.missing}</td>
@@ -380,7 +462,7 @@ function renderStats(stats) {
 
 function badge(item) {
   if (!item.yolo_detected) return '<span class="badge fallback">fallback</span>';
-  return `<span class="badge yolo">YOLO ${item.det_conf ?? ''}</span>`;
+  return `<span class="badge yolo">YOLO ${escapeHtml(item.det_conf ?? '')}</span>`;
 }
 
 function computeMissingExtra(curve) {
@@ -400,33 +482,114 @@ function computeMissingExtra(curve) {
 
 function renderSections(missing, extra) {
   sections.innerHTML = '';
-  for (const [title, byPet] of [['False positives (model would tag, not tagged)', extra], ['Missing (you tagged, model missed)', missing]]) {
+  for (const [kind, title, byPet] of [['extra', 'False positives (model would tag, not tagged)', extra], ['missing', 'Missing (you tagged, model missed)', missing]]) {
     const section = document.createElement('div');
     section.innerHTML = `<h2>${title}</h2>`;
     for (const [pet, items] of Object.entries(byPet)) {
       if (!items.length) continue;
+      const key = `${title}|${pet}`;
       const grid = document.createElement('div');
       grid.className = 'grid';
       const h3 = document.createElement('h3');
       h3.className = 'collapsible';
-      h3.innerHTML = `<span class="arrow">&#9660;</span> ${pet} <span class="count">(${items.length})</span>`;
+      const isCollapsed = collapsedPets.has(key);
+      h3.innerHTML = `<span class="arrow">${isCollapsed ? '&#9654;' : '&#9660;'}</span> ${escapeHtml(pet)} <span class="count">(${items.length})</span>`;
+      if (isCollapsed) grid.style.display = 'none';
       h3.addEventListener('click', () => {
         const collapsed = grid.style.display === 'none';
         grid.style.display = collapsed ? '' : 'none';
         h3.querySelector('.arrow').innerHTML = collapsed ? '&#9660;' : '&#9654;';
+        if (collapsed) collapsedPets.delete(key); else collapsedPets.add(key);
       });
       section.appendChild(h3);
       for (const item of items) {
-        const a = document.createElement('a');
-        a.className = 'card';
-        a.href = `${window._immichUrl || ''}/photos/${item.asset_id}`;
-        a.target = '_blank';
-        a.innerHTML = `<img src="/api/thumb/${item.asset_id}" loading="lazy"><div class="meta">${(item.score * 100).toFixed(0)}% ${badge(item)}</div><div class="meta">${item.date}</div>`;
-        grid.appendChild(a);
+        const card = document.createElement('div');
+        card.className = 'card';
+        const link = document.createElement('a');
+        link.href = `${window._immichUrl || ''}/photos/${item.asset_id}`;
+        link.target = '_blank';
+        link.innerHTML = `<img src="/api/thumb/${escapeHtml(item.asset_id)}" loading="lazy">`;
+        card.appendChild(link);
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.innerHTML = `${(item.score * 100).toFixed(0)}% ${badge(item)}`;
+        card.appendChild(meta);
+        const date = document.createElement('div');
+        date.className = 'meta';
+        date.textContent = item.date;
+        card.appendChild(date);
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const negBtn = document.createElement('button');
+        negBtn.className = 'qa';
+        negBtn.type = 'button';
+        negBtn.textContent = 'Not a pet';
+        negBtn.title = 'Mark this photo as "not a pet"';
+        negBtn.addEventListener('click', () => triageNegative(item, negBtn));
+        actions.appendChild(negBtn);
+        const refBtn = document.createElement('button');
+        refBtn.className = 'qa';
+        refBtn.type = 'button';
+        refBtn.textContent = 'Add ref';
+        refBtn.title = `Add this photo as a reference for ${pet}`;
+        refBtn.addEventListener('click', () => triageAddRef(pet, item, refBtn));
+        actions.appendChild(refBtn);
+        card.appendChild(actions);
+        grid.appendChild(card);
       }
       section.appendChild(grid);
     }
     sections.appendChild(section);
+  }
+}
+
+async function triageNegative(item, btn) {
+  btn.disabled = true;
+  try {
+    const resp = await fetch('/api/negatives', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ entries: [{ asset_id: item.asset_id, bbox: item.bbox || null }] }),
+    });
+    if (!resp.ok) throw new Error('Failed to add negative');
+    btn.textContent = '✓ Not a pet';
+    btn.classList.add('done');
+    showToast('Added to "not a pet"');
+  } catch (e) {
+    showToast('Could not add to "not a pet"');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function triageAddRef(pet, item, btn) {
+  btn.disabled = true;
+  try {
+    // POST /pets/{pet}/assets replaces the whole ref list, so merge with the current list.
+    const existingResp = await fetch(`/api/pets/${encodeURIComponent(pet)}/assets`);
+    if (!existingResp.ok) throw new Error('Could not load current refs');
+    const existingAssets = (await existingResp.json()).assets || [];
+    const existingCrops = existingAssets.map(a => ({ asset_id: a.id, crop_idx: a.crop_idx ?? null, bbox: a.bbox ?? null }));
+    const newCrop = { asset_id: item.asset_id, crop_idx: null, bbox: item.bbox || null };
+    const seen = new Set();
+    const merged = [...existingCrops, newCrop].filter(c => {
+      const k = c.crop_idx != null ? `${c.asset_id}_${c.crop_idx}` : c.asset_id;
+      if (seen.has(k)) return false;
+      seen.add(k); return true;
+    });
+    const resp = await fetch(`/api/pets/${encodeURIComponent(pet)}/assets`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ assets: merged }),
+    });
+    if (!resp.ok) throw new Error('Failed to add ref');
+    btn.textContent = '✓ Ref added';
+    btn.classList.add('done');
+    showToast(`Added as reference for ${pet}`);
+  } catch (e) {
+    showToast('Could not add reference');
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -480,19 +643,65 @@ function renderDerived() {
   renderSections(missing, extra);
 }
 
+function validateResult(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return 'Result must be a JSON object';
+  const curve = result.curve;
+  if (curve === undefined) return 'Missing "curve" object';
+  if (curve === null || typeof curve !== 'object' || Array.isArray(curve)) return '"curve" must be an object';
+  for (const bucket of Object.keys(curve)) {
+    const byPet = curve[bucket];
+    if (byPet === null || typeof byPet !== 'object' || Array.isArray(byPet)) return `Bucket "${bucket}" must be an object`;
+    for (const pet of Object.keys(byPet)) {
+      const entry = byPet[pet];
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return `Bucket "${bucket}" pet "${pet}" must be an object`;
+      for (const kind of ['gt', 'extra']) {
+        const list = entry[kind];
+        if (list === undefined) continue;
+        if (!Array.isArray(list)) return `Bucket "${bucket}" pet "${pet}" "${kind}" must be an array`;
+        for (const item of list) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return `Bucket "${bucket}" pet "${pet}" "${kind}" items must be objects`;
+          if (typeof item.asset_id !== 'string' || !item.asset_id) return `Bucket "${bucket}" pet "${pet}" "${kind}" items must have a string asset_id`;
+          if (typeof item.score !== 'number' || !isFinite(item.score)) return `Bucket "${bucket}" pet "${pet}" "${kind}" items must have a numeric score`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 document.getElementById('importFile').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const result = JSON.parse(await file.text());
+  let result;
+  try {
+    result = JSON.parse(await file.text());
+  } catch (err) {
+    statusEl.textContent = `Could not import ${file.name}: not valid JSON.`;
+    e.target.value = '';
+    return;
+  }
+  const problem = validateResult(result);
+  if (problem) {
+    statusEl.textContent = `Could not import ${file.name}: ${problem}`;
+    e.target.value = '';
+    return;
+  }
   // Push to the server too, so the download link (server-rendered, not a client blob URL)
   // can serve this result back. Some browsers don't reliably honor <a download> on blob
   // URLs, silently saving with the blob's internal id and no extension instead.
-  await fetch('/api/analysis/benchmark/result', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(result),
-  });
-  statusEl.textContent = `Imported ${file.name}.`;
+  let stored = false;
+  try {
+    const resp = await fetch('/api/analysis/benchmark/result', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(result),
+    });
+    stored = resp.ok;
+  } catch (_) {}
+  statusEl.textContent = stored
+    ? `Imported ${file.name}.`
+    : `Imported ${file.name} locally, but could not store it on the server (download link may be stale).`;
+  e.target.value = '';
   render(result);
 });
 
@@ -565,24 +774,37 @@ async function poll() {
 // Load immich URL for links, prefill YOLO confidence and starting CLIP thresholds from
 // the live production settings, and show any already-completed result on page load.
 async function init() {
-  const cfg = await (await fetch('/api/config')).json();
-  window._immichUrl = cfg.immich_external_url || '';
-  const settings = await (await fetch('/api/settings')).json();
-  document.getElementById('benchYoloConf').value = settings.yolo_conf;
-  if (settings.threshold !== undefined) {
-    tierThresholds = {
-      yolo: settings.threshold,
-      fallback_bucket: settings.threshold_fallback !== undefined ? settings.threshold_fallback : settings.threshold,
-    };
+  try {
+    const cfg = await (await fetch('/api/config')).json();
+    window._immichUrl = cfg.immich_external_url || '';
+  } catch (_) {
+    window._immichUrl = '';
+    statusEl.textContent = 'Could not load server config (photo links will open without an Immich URL).';
   }
-  const resp = await fetch('/api/analysis/benchmark');
-  const data = await resp.json();
-  if (data.progress.running) {
-    stopBtn.style.display = '';
-    statusEl.textContent = `Running: ${data.progress.current}/${data.progress.total}`;
-    poll();
-  } else if (data.result) {
-    render(data.result);
+  try {
+    const settings = await (await fetch('/api/settings')).json();
+    document.getElementById('benchYoloConf').value = settings.yolo_conf;
+    if (settings.threshold !== undefined) {
+      tierThresholds = {
+        yolo: settings.threshold,
+        fallback_bucket: settings.threshold_fallback !== undefined ? settings.threshold_fallback : settings.threshold,
+      };
+    }
+  } catch (_) {
+    statusEl.textContent = 'Could not load settings; using default thresholds.';
+  }
+  try {
+    const resp = await fetch('/api/analysis/benchmark');
+    const data = await resp.json();
+    if (data.progress.running) {
+      stopBtn.style.display = '';
+      statusEl.textContent = `Running: ${data.progress.current}/${data.progress.total}`;
+      poll();
+    } else if (data.result) {
+      render(data.result);
+    }
+  } catch (_) {
+    statusEl.textContent = 'Could not load any existing benchmark result.';
   }
 }
 init();
