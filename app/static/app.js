@@ -806,7 +806,19 @@ function pollScanResult() {
 function showScanResult(r) {
   const el = document.getElementById('scanResult');
   const stopBtn = document.getElementById('stopScanBtn');
-  if (!r || r.status === 'none') { el.style.display = 'none'; stopBtn.style.display = 'none'; return; }
+  const lcQueue = (r && r.low_confidence_queue) || 0;
+  if (!r || r.status === 'none') {
+    stopBtn.style.display = 'none';
+    if (lcQueue > 0) {
+      el.className = 'scan-result';
+      el.style.display = '';
+      el.innerHTML = `<div class="scan-result-header">Review queue</div>` +
+        `<button class="btn" style="font-size:11px;margin-top:8px;width:100%;" onclick="viewScanLowConf()">Review ${lcQueue} low confidence</button>`;
+    } else {
+      el.style.display = 'none';
+    }
+    return;
+  }
   el.className = 'scan-result';
   el.style.display = '';
   const stat = (label, val, cls) => `<div class="poll-stat"><span class="poll-stat-label">${label}</span><span class="poll-stat-val ${val > 0 ? cls : ''}">${val}</span></div>`;

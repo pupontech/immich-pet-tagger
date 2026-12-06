@@ -1403,17 +1403,22 @@ async def _run_manual_scan(generation: int, scan_since: str, scan_until: str | N
 @router.get("/scan/result")
 async def get_scan_result():
     result = state.manual_scan_result
-    if not result:
-        return {"status": "none"}
     skipped = set(data.load_skipped_ids(DATA_DIR))
     neg_index = data.index_crop_entries(data.load_negatives(DATA_DIR))
+    merged_lc = data.merge_low_confidence(data.load_low_confidence(DATA_DIR), state.scan_low_conf_assets or [])
     filtered_count = len({
-        a["asset_id"] for a in (state.scan_low_conf_assets or [])
+        a["asset_id"] for a in merged_lc
         if a["asset_id"] not in skipped and not data.crop_entry_matches(neg_index, a["asset_id"], a.get("bbox"))
     })
+    if not result:
+        if filtered_count > 0:
+            return {"status": "none", "low_confidence_queue": filtered_count}
+        return {"status": "none"}
     counts = {**result.get("counts", {}), "low_confidence": filtered_count}
     processed = counts.pop("processed", 0)
     response = {**result, "counts": counts}
+    if filtered_count > 0:
+        response["low_confidence_queue"] = filtered_count
     if result.get("status") == "running":
         # total stays None until the asset list has been fetched from Immich.
         response["total"] = counts.get("fetched")

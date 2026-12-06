@@ -66,14 +66,14 @@ API routes for the enrollment UI. All Immich communication happens here; the bro
 - `async stop_scan()` L1354
 - `async _run_manual_scan(generation, scan_since, scan_until)` L1363
 - `async get_scan_result()` L1404
-- `async get_scan_low_confidence()` L1425
-- `async list_immich_people()` L1460
-- `_cache_if_ok(status_code, headers)` L1483
-- `async person_thumbnail(person_id)` L1488
-- `async get_asset_crops(asset_id)` L1502: Look up one asset by ID and return its detected animal crops, so a user can manually add a reference or negative by pasting an Immich photo link or ID.
-- `async _grid_thumbnail(asset_id)` L1521: Immich's small thumbnail (about 250px) for grid tiles. The large preview size is only needed as a source for crops and for embedding (embedder.fetch_thumbnail).
-- `async thumbnail(asset_id)` L1534
-- `async animal_crop(asset_id, bbox)` L1539: Return a cropped animal region by bbox (x1,y1,x2,y2 normalized), or the full thumbnail.
+- `async get_scan_low_confidence()` L1430
+- `async list_immich_people()` L1465
+- `_cache_if_ok(status_code, headers)` L1488
+- `async person_thumbnail(person_id)` L1493
+- `async get_asset_crops(asset_id)` L1507: Look up one asset by ID and return its detected animal crops, so a user can manually add a reference or negative by pasting an Immich photo link or ID.
+- `async _grid_thumbnail(asset_id)` L1526: Immich's small thumbnail (about 250px) for grid tiles. The large preview size is only needed as a source for crops and for embedding (embedder.fetch_thumbnail).
+- `async thumbnail(asset_id)` L1539
+- `async animal_crop(asset_id, bbox)` L1544: Return a cropped animal region by bbox (x1,y1,x2,y2 normalized), or the full thumbnail.
 Constants: IMMICH_EXTERNAL_URL, DATA_DIR, PETS_DIR, LONG_REQUEST_TIMEOUT, KEEPALIVE_INTERVAL, _DATE_RE, _VERSION_FILE_LOCAL, _VERSION_FILE_ROOT, BENCHMARK_BUCKETS, SWEEP_SCORE_FLOOR, ASSET_IMAGE_CACHE, PERSON_IMAGE_CACHE, CROP_TILE_MAX
 
 ## app/classifier.py
@@ -316,32 +316,32 @@ Standalone entry point for running one poll cycle in an isolated OS process.
 - `loadScanResult` L786
 - `pollScanResult` L795
 - `showScanResult` L806
-- `viewScanLowConf` L872
-- `renderScanLowConfFilterBtns` L896
-- `dropScanLowConf` L911
-- `renderScanLowConf` L920
-- `applyTimestamp` L930
-- `stopScan` L949
-- `modalError` L962
-- `clearModalError` L963
-- `openAddPet` L965
-- `closeModal` L970
-- `submitAddPet` L972
-- `openEditPet` L999
-- `closeEditModal` L1009
-- `submitEditPet` L1011
-- `openDeletePet` L1048
-- `closeDeleteModal` L1058
-- `confirmDeletePet` L1060
-- `confirmResetPet` L1076
-- `openImportPet` L1093
-- `renderImportPeople` L1109
-- `filterImportPeople` L1123
-- `handlePersonCardClick` L1128
-- `closeImportPicker` L1143
-- `closeImportDetail` L1144
-- `backToImportPicker` L1145
-- `submitImportPet` L1147
+- `viewScanLowConf` L884
+- `renderScanLowConfFilterBtns` L908
+- `dropScanLowConf` L923
+- `renderScanLowConf` L932
+- `applyTimestamp` L942
+- `stopScan` L961
+- `modalError` L974
+- `clearModalError` L975
+- `openAddPet` L977
+- `closeModal` L982
+- `submitAddPet` L984
+- `openEditPet` L1011
+- `closeEditModal` L1021
+- `submitEditPet` L1023
+- `openDeletePet` L1060
+- `closeDeleteModal` L1070
+- `confirmDeletePet` L1072
+- `confirmResetPet` L1088
+- `openImportPet` L1105
+- `renderImportPeople` L1121
+- `filterImportPeople` L1135
+- `handlePersonCardClick` L1140
+- `closeImportPicker` L1155
+- `closeImportDetail` L1156
+- `backToImportPicker` L1157
+- `submitImportPet` L1159
 
 ## scripts/gen_codemap.py
 Generate CODEMAP.md: an index of functions/classes with line numbers.
