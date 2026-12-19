@@ -28,10 +28,14 @@ MODEL_WORKERS = inference_workers()
 _default_scan_workers = MODEL_WORKERS * 32 if is_gpu(pick_device()) else 8
 SCAN_WORKERS = int(os.environ.get("SCAN_WORKERS", _default_scan_workers))
 CLIP_BATCH_SIZE = int(os.environ.get("CLIP_BATCH_SIZE", 32))
-CLIP_MODEL_NAME = os.environ.get("CLIP_MODEL_NAME", "ViT-B-16")
-CLIP_PRETRAINED = os.environ.get("CLIP_PRETRAINED", "openai")
+_DEFAULT_EMBED_BACKEND = "clip"
+_DEFAULT_TIMM_MODEL_NAME = "vit_base_patch14_dinov2.lvd142m"
 _DEFAULT_CLIP_MODEL_NAME = "ViT-B-16"
 _DEFAULT_CLIP_PRETRAINED = "openai"
+EMBED_BACKEND = os.environ.get("EMBED_BACKEND", _DEFAULT_EMBED_BACKEND).strip().lower()
+TIMM_MODEL_NAME = os.environ.get("TIMM_MODEL_NAME", _DEFAULT_TIMM_MODEL_NAME)
+CLIP_MODEL_NAME = os.environ.get("CLIP_MODEL_NAME", _DEFAULT_CLIP_MODEL_NAME)
+CLIP_PRETRAINED = os.environ.get("CLIP_PRETRAINED", _DEFAULT_CLIP_PRETRAINED)
 _DEFAULT_YOLO_MODEL_NAME = "yolov8n.pt"
 _DEFAULT_YOLO_CONF = 0.25
 _DEFAULT_IOU_THRESHOLD = 0.7
@@ -116,7 +120,19 @@ def _inference_mode():
     return torch.no_grad()
 
 
-def _encode_with_autocast(model, tensors, device):
+def _forward_embedding(model, tensors, backend="clip"):
+    """Run the backend's feature extractor and return its embedding tensor."""
+    if backend == "timm":
+        out = model(tensors)
+        if isinstance(out, dict):
+            out = out.get("features") or out.get("embedding") or list(out.values())[0]
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        return out
+    return model.encode_image(tensors)
+
+
+def _encode_with_autocast(model, tensors, device, backend="clip"):
     """Encode with FP16/BF16 autocast on CUDA, returning float32 features."""
     if device == "cuda":
         autocast = getattr(torch, "autocast", None)
@@ -130,24 +146,45 @@ def _encode_with_autocast(model, tensors, device):
                 amp_dtype = f16
             if amp_dtype is not None:
                 with autocast("cuda", dtype=amp_dtype):
-                    return model.encode_image(tensors).float()
-    return model.encode_image(tensors).float()
+                    return _forward_embedding(model, tensors, backend).float()
+    return _forward_embedding(model, tensors, backend).float()
+
+
+def _load_embed_model():
+    """Load the configured embedding model and its preprocessing transform.
+
+    Returns (model, preprocess, backend). Supports OpenCLIP (`clip`) and any
+    timm image backbone (`timm`), e.g. DINOv2/DINOv3.
+    """
+    if EMBED_BACKEND == "timm":
+        import timm
+
+        model = timm.create_model(TIMM_MODEL_NAME, pretrained=True, num_classes=0)
+        data_config = timm.data.resolve_model_data_config(model)
+        preprocess = timm.data.create_transform(**data_config, is_training=False)
+        return model, preprocess, "timm"
+    if EMBED_BACKEND == "clip":
+        model, _, preprocess = open_clip.create_model_and_transforms(
+            CLIP_MODEL_NAME, pretrained=CLIP_PRETRAINED
+        )
+        return model, preprocess, "clip"
+    raise ValueError(f"Unknown EMBED_BACKEND '{EMBED_BACKEND}' (expected 'clip' or 'timm')")
 
 
 def _clip_batch_loop(worker_id: int) -> None:
     global _clip_batch_total, _clip_batch_count, _clip_preprocess_fn, _clip_load_error
     global runtime_errors, last_runtime_error
     device = pick_device()
-    log.info(f"CLIP worker {worker_id} loading on {device}...")
+    log.info(f"Embedding worker {worker_id} loading {EMBED_BACKEND} model on {device}...")
     try:
-        model, preprocess, _ = open_clip.create_model_and_transforms(CLIP_MODEL_NAME, pretrained=CLIP_PRETRAINED)
+        model, preprocess, backend = _load_embed_model()
         with submit_lock(device):
             model.eval().to(device)
     except Exception as e:
         _clip_load_error = str(e)
         log.error(
-            f"CLIP worker {worker_id} failed to load: {e}. "
-            "On first start the CLIP model is downloaded (~350 MB). "
+            f"Embedding worker {worker_id} failed to load: {e}. "
+            "On first start the embedding model is downloaded from the internet. "
             "Ensure the container has internet access, then restart."
         )
         return
@@ -183,14 +220,14 @@ def _clip_batch_loop(worker_id: int) -> None:
                 with torch.cuda.stream(stream):
                     tensors = stacked.to(device, non_blocking=True)
                     with _inference_mode():
-                        feats = _encode_with_autocast(model, tensors, device)
+                        feats = _encode_with_autocast(model, tensors, device, backend)
                         feats = feats / feats.norm(dim=-1, keepdim=True)
                 stream.synchronize()
                 vecs = feats.float().cpu().numpy()
             else:
                 with submit_lock(device):
                     with _inference_mode():
-                        feats = _encode_with_autocast(model, stacked.to(device), device)
+                        feats = _encode_with_autocast(model, stacked.to(device), device, backend)
                         feats = feats / feats.norm(dim=-1, keepdim=True)
                     vecs = feats.float().cpu().numpy()
         except Exception as e:
@@ -498,7 +535,8 @@ def _cache_suffix() -> str:
     don't lose their cache."""
     import detector as _det
     if (
-        CLIP_MODEL_NAME == _DEFAULT_CLIP_MODEL_NAME
+        EMBED_BACKEND == _DEFAULT_EMBED_BACKEND
+        and CLIP_MODEL_NAME == _DEFAULT_CLIP_MODEL_NAME
         and CLIP_PRETRAINED == _DEFAULT_CLIP_PRETRAINED
         and _det.YOLO_MODEL_NAME == _DEFAULT_YOLO_MODEL_NAME
         and _det.YOLO_CONF == _DEFAULT_YOLO_CONF
@@ -506,7 +544,12 @@ def _cache_suffix() -> str:
         and _det.YOLO_INPUT_SIZE == _DEFAULT_YOLO_INPUT_SIZE
     ):
         return ""
-    parts = [CLIP_MODEL_NAME, CLIP_PRETRAINED, _det.YOLO_MODEL_NAME]
+    if EMBED_BACKEND == "timm":
+        parts = ["timm", TIMM_MODEL_NAME, _det.YOLO_MODEL_NAME]
+    else:
+        parts = [CLIP_MODEL_NAME, CLIP_PRETRAINED, _det.YOLO_MODEL_NAME]
+        if EMBED_BACKEND != _DEFAULT_EMBED_BACKEND:
+            parts.insert(0, EMBED_BACKEND)
     if _det.YOLO_CONF != _DEFAULT_YOLO_CONF:
         parts.append(f"conf{_det.YOLO_CONF:g}")
     if _det.IOU_THRESHOLD != _DEFAULT_IOU_THRESHOLD:

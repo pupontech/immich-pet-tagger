@@ -26,7 +26,10 @@ def wtmp():
 # ---------------------------------------------------------------------------
 
 def _set_cache_inputs(monkeypatch, clip_name="ViT-B-16", clip_pretrained="openai",
+                      backend="clip", timm_name="vit_base_patch14_dinov2.lvd142m",
                       yolo_name="yolov8n.pt", conf=0.25, iou=0.7, size=640):
+    monkeypatch.setattr(embedder, "EMBED_BACKEND", backend)
+    monkeypatch.setattr(embedder, "TIMM_MODEL_NAME", timm_name)
     monkeypatch.setattr(embedder, "CLIP_MODEL_NAME", clip_name)
     monkeypatch.setattr(embedder, "CLIP_PRETRAINED", clip_pretrained)
     monkeypatch.setattr(detector, "YOLO_MODEL_NAME", yolo_name)
@@ -70,6 +73,78 @@ def test_cache_suffix_clip_model_invalidates(monkeypatch):
     default = embedder._cache_suffix()
     _set_cache_inputs(monkeypatch, clip_name="ViT-L-14")
     assert embedder._cache_suffix() != default
+
+
+def test_cache_suffix_timm_backend_and_model_invalidate(monkeypatch):
+    _set_cache_inputs(monkeypatch)
+    default = embedder._cache_suffix()
+    _set_cache_inputs(monkeypatch, backend="timm")
+    timm_suffix = embedder._cache_suffix()
+    assert timm_suffix != default
+    assert "timm" in timm_suffix
+    _set_cache_inputs(monkeypatch, backend="timm", timm_name="vit_large_patch16_dinov3.lvd1689m")
+    assert embedder._cache_suffix() != timm_suffix
+
+
+def test_load_embed_model_uses_validation_transform_for_clip(monkeypatch):
+    monkeypatch.setattr(embedder, "EMBED_BACKEND", "clip")
+    monkeypatch.setattr(
+        embedder.open_clip,
+        "create_model_and_transforms",
+        lambda *a, **kw: ("model", "train_transform", "val_transform"),
+    )
+    model, preprocess, backend = embedder._load_embed_model()
+    assert model == "model"
+    assert preprocess == "val_transform"
+    assert backend == "clip"
+
+
+def test_load_embed_model_rejects_unknown_backend(monkeypatch):
+    monkeypatch.setattr(embedder, "EMBED_BACKEND", "bogus")
+    with pytest.raises(ValueError, match="Unknown EMBED_BACKEND"):
+        embedder._load_embed_model()
+
+
+def test_load_embed_model_timm_uses_eval_transform(monkeypatch):
+    import sys
+    import types
+
+    calls = {}
+    fake_model = types.SimpleNamespace(eval=lambda: None)
+
+    fake_timm = types.ModuleType("timm")
+    fake_timm.create_model = lambda name, pretrained, num_classes: (
+        calls.update(name=name, pretrained=pretrained, num_classes=num_classes) or fake_model
+    )
+    fake_timm.data = types.SimpleNamespace(
+        resolve_model_data_config=lambda model: {"input_size": (3, 224, 224)},
+        create_transform=lambda **kw: (
+            calls.update(transform_kwargs=kw) or "eval_transform"
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "timm", fake_timm)
+    monkeypatch.setattr(embedder, "EMBED_BACKEND", "timm")
+    monkeypatch.setattr(embedder, "TIMM_MODEL_NAME", "vit_small_patch14_dinov2.lvd142m")
+
+    model, preprocess, backend = embedder._load_embed_model()
+    assert model is fake_model
+    assert preprocess == "eval_transform"
+    assert backend == "timm"
+    assert calls["name"] == "vit_small_patch14_dinov2.lvd142m"
+    assert calls["pretrained"] is True
+    assert calls["num_classes"] == 0
+    assert calls["transform_kwargs"]["is_training"] is False
+
+
+def test_forward_embedding_handles_timm_tensor_and_dict(monkeypatch):
+    import torch
+
+    class _FakeModel:
+        def __call__(self, x):
+            return {"features": torch.Tensor()}
+
+    out = embedder._forward_embedding(_FakeModel(), object(), backend="timm")
+    assert isinstance(out, torch.Tensor)
 
 
 # ---------------------------------------------------------------------------

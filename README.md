@@ -202,14 +202,16 @@ Want to contribute code? See [CONTRIBUTING.md](CONTRIBUTING.md).
 | `IMMICH_API_KEY` | required | Immich API key |
 | `TAG_NAME` | *(unset, `immich-pet-tagger` in docker-compose.yml)* | If set, this Immich tag is applied to every photo the tagger writes a face to (scans or enrolling a reference), giving you a review queue in Immich. Use `/` for a nested tag (e.g. `Pets/Review`), or remove the line to disable it. Created on first use, and removed from a photo again when its last pet face is removed. Removing it yourself in Immich is safe, Pet Tagger never reads it back. Not applied retroactively to photos tagged before it was enabled. |
 | `POLL_INTERVAL` | `3600` | Seconds between background scans. Models are loaded only during a scan and unloaded afterward to save RAM. |
-| `CLIP_MODEL_NAME` | `ViT-B-16` | CLIP model architecture, passed to `open_clip.create_model_and_transforms`. See [open_clip's pretrained list](https://github.com/mlfoundations/open_clip/blob/main/docs/pretrained.md) for valid combinations with `CLIP_PRETRAINED`. Larger models need more RAM/VRAM per `MODEL_WORKERS` thread. Embedding caches are namespaced per CLIP/YOLO model combo, so switching is safe and does not affect other models' cached data, but each new combo starts with a cold cache and re-embeds refs and assets on first use. |
-| `CLIP_PRETRAINED` | `openai` | CLIP pretrained weights tag for `CLIP_MODEL_NAME`. |
+| `EMBED_BACKEND` | `clip` | Embedding model backend: `clip` (OpenCLIP) or `timm` (any timm / Hugging Face vision backbone, e.g. DINOv2/DINOv3). |
+| `CLIP_MODEL_NAME` | `ViT-B-16` | Used when `EMBED_BACKEND=clip`: CLIP model architecture, passed to `open_clip.create_model_and_transforms`. See [open_clip's pretrained list](https://github.com/mlfoundations/open_clip/blob/main/docs/pretrained.md) for valid combinations with `CLIP_PRETRAINED`. Larger models need more RAM/VRAM per `MODEL_WORKERS` thread. Embedding caches are namespaced per embedding/YOLO model combo, so switching is safe and does not affect other models' cached data, but each new combo starts with a cold cache and re-embeds refs and assets on first use. |
+| `CLIP_PRETRAINED` | `openai` | Used when `EMBED_BACKEND=clip`: CLIP pretrained weights tag for `CLIP_MODEL_NAME`. |
+| `TIMM_MODEL_NAME` | `vit_base_patch14_dinov2.lvd142m` | Used when `EMBED_BACKEND=timm`: timm model id (loaded via `timm.create_model(..., pretrained=True, num_classes=0)`). E.g. `vit_large_patch16_dinov3.lvd1689m` or `vit_base_patch14_dinov2.lvd142m`. Larger models need more RAM/VRAM per `MODEL_WORKERS` thread. |
 | `YOLO_MODEL_NAME` | `yolov8n.pt` | YOLO detection model, passed to `ultralytics.YOLO`. Any Ultralytics-compatible weights file works (e.g. `yolov8s.pt`, `yolov8m.pt` for better accuracy at the cost of speed), as long as it's COCO-trained so the animal class IDs still line up. Larger models need more RAM/VRAM per `MODEL_WORKERS` thread. |
 | `SCAN_WORKERS` | `MODEL_WORKERS × 32` (GPU) / `8` (CPU) | Concurrent thumbnail fetches. Auto-derived to keep GPU batches full. Override only if Immich feels slow during scans. |
 | `MODEL_WORKERS` | `2` (GPU) / `1` (CPU) | Parallel YOLO and CLIP inference threads, on GPU and CPU alike. `2` is optimal for GPU; CPU defaults to `1` since a second worker just duplicates the models in RAM with no throughput gain. Values below `1` are treated as `1`. Replaces `GPU_WORKERS`, which is still read when `MODEL_WORKERS` is unset. |
 | `YOLO_INPUT_SIZE` | `640` | YOLO detection resolution in pixels. Higher values improve detection of small animals at the cost of more memory and compute. Must be a multiple of 32. |
 | `YOLO_BATCH_SIZE` | `32` | Max images per YOLO inference batch. Reduce if you hit GPU out-of-memory errors. |
-| `CLIP_BATCH_SIZE` | `32` | Max images per CLIP embedding batch. Reduce if you hit GPU out-of-memory errors. |
+| `CLIP_BATCH_SIZE` | `32` | Max images per embedding batch (CLIP or timm backend). Reduce if you hit GPU out-of-memory errors. |
 | `EMBED_CACHE_SIZE` | `5000` | Max number of embeddings kept in the in-memory LRU cache. Older entries are evicted when the limit is reached. |
 | `THRESHOLD` | `0.8` | Min confidence (0–1) to tag a photo, when YOLO found a real crop. |
 | `THRESHOLD_FALLBACK` | same as `THRESHOLD` (`0.85` in docker-compose.yml) | Min confidence (0–1) to tag a photo when YOLO found nothing and the whole image was classified instead of a crop. This fallback is a noisier signal than a real crop, so raising it above `THRESHOLD` trades a bit of recall for fewer false positives. |
@@ -271,7 +273,26 @@ If you want to try it, set in `docker-compose.yml`:
 - CLIP_PRETRAINED=openai
 ```
 
-Switching is safe and reversible (see `CLIP_MODEL_NAME` above). Use **Tagging accuracy** (📊 icon in the sidebar, or `/accuracy.html`) to compare recall/false-positive rates against your current setup before committing to the switch on a full scan.
+### DINOv2 / DINOv3 embeddings (optional, GPU)
+
+For better tagging accuracy on GPU hardware, switch the embedding backend to timm and use a DINOv2 or DINOv3 vision backbone instead of OpenCLIP. Example for DINOv2 ViT-L/14:
+
+```yaml
+- YOLO_MODEL_NAME=yolov8s.pt
+- EMBED_BACKEND=timm
+- TIMM_MODEL_NAME=vit_large_patch14_dinov2.lvd142m
+- CLIP_BATCH_SIZE=8
+```
+
+`TIMM_MODEL_NAME` accepts any timm model id that supports `num_classes=0`, including:
+- `vit_small_patch14_dinov2.lvd142m` (22M parameters, 384-dim, fastest)
+- `vit_base_patch14_dinov2.lvd142m` (87M parameters, 768-dim)
+- `vit_large_patch14_dinov2.lvd142m` (304M parameters, 1024-dim, best accuracy/unknown-rejection trade-off in testing)
+- `vit_large_patch16_dinov3.lvd1689m` / `vit_huge_plus_patch16_dinov3.lvd1689m` (DINOv3 alternatives; larger/faster variants trade accuracy for speed)
+
+Embedding caches are namespaced per embedding backend/model and YOLO model, so switching is safe and reversible; each new combo starts with a cold cache and re-embeds references and assets on first use. The first run downloads the selected timm weights (into the container's `/data/.cache` volume).
+
+Switching is safe and reversible (see `EMBED_BACKEND` / `TIMM_MODEL_NAME` above). Use **Tagging accuracy** (📊 icon in the sidebar, or `/accuracy.html`) to compare recall/false-positive rates against your current setup before committing to the switch on a full scan.
 
 ## Limitations
 
